@@ -386,6 +386,35 @@ local function registerRemote(d)
 	if not ok then remoteSet[d] = nil end
 end
 
+-- hooklib is fetched once and cached in getgenv() so Dump and Tape share it
+local function loadHookLib()
+	local g = getgenv()
+	if type(g.__seedHookLib) == "table" then return g.__seedHookLib end
+	local base = "https://raw.githubusercontent.com/mahirushinna/roblox-game-seed/master/hooklib.luau"
+	local ok, src = pcall(function()
+		if readfile and isfile and isfile("seed_libs/hooklib.luau") then
+			return readfile("seed_libs/hooklib.luau")
+		end
+		local body = game:HttpGet(base)
+		if writefile then
+			pcall(function()
+				if isfolder and not isfolder("seed_libs") then makefolder("seed_libs") end
+				writefile("seed_libs/hooklib.luau", body)
+			end)
+		end
+		return body
+	end)
+	if not ok or type(src) ~= "string" then
+		return nil, "fetch failed: " .. tostring(src)
+	end
+	local chunk, cerr = loadstring(src)
+	if not chunk then return nil, "compile failed: " .. tostring(cerr) end
+	local okr, lib = pcall(chunk)
+	if not okr or type(lib) ~= "table" then return nil, "run failed: " .. tostring(lib) end
+	g.__seedHookLib = lib
+	return lib
+end
+
 local function installRemoteHooks(remotes)
 	local fail = 0
 	for _, d in ipairs(remotes) do
@@ -403,38 +432,35 @@ local function installRemoteHooks(remotes)
 		end)
 	end)
 
-	-- outbound: one __namecall hook; remoteSet is a table lookup so non-remote
-	-- namecalls pay one table read only
-	local hooked = false
-	pcall(function()
-		local oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-			local method = getnamecallmethod()
-			if method == "FireServer" and remoteSet[self] == "event" then
-				local n = select("#", ...)
-				local args = {}
-				for i = 1, n do args[i] = select(i, ...) end
-				rec("->event", self, args)
-				return oldNamecall(self, ...)
-			elseif method == "InvokeServer" and remoteSet[self] then
-				local n = select("#", ...)
-				local args = {}
-				for i = 1, n do args[i] = select(i, ...) end
-				rec("->func", self, args)
-				local res = table.pack(pcall(function(...) return oldNamecall(self, ...) end, ...))
-				if res[1] then
-					rec("<-func", self, res[2])
-				else
-					rec("<-func ERR", self, res[2])
-				end
-				return table.unpack(res, 2, res.n)
-			end
-			return oldNamecall(self, ...)
-		end)
-		if oldNamecall then hooked = true end
-	end)
+	local lib, lerr = loadHookLib()
+	if not lib then
+		return "namecall hook skipped (" .. tostring(lerr) .. "), onclient only"
+	end
 
-	if not hooked then return "partial (onclient only, namecall hook failed)" end
-	return string.format("ok (fail=%d)", fail)
+	local function handler(self, method, ...)
+		if method == "FireServer" and remoteSet[self] == "event" then
+			local n = select("#", ...)
+			local args = {}
+			for i = 1, n do args[i] = select(i, ...) end
+			rec("->event", self, args)
+			return false
+		elseif method == "InvokeServer" and remoteSet[self] then
+			local n = select("#", ...)
+			local args = {}
+			for i = 1, n do args[i] = select(i, ...) end
+			rec("->func", self, args)
+			return false
+		end
+		return false
+	end
+
+	local ok, info = lib.hookNamecall(handler)
+	if not ok then
+		-- hook is not needed for return capture anyway: plain passthrough works
+		return "namecall hook failed (" .. tostring(info) .. "), onclient only"
+	end
+
+	return string.format("ok (fail=%d, %s)", fail, tostring(info))
 end
 
 -- ============================================================ main

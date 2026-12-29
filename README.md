@@ -8,6 +8,8 @@ One-shot dumper for a Roblox game, run from an executor (Arceus X / Delta / ARC 
 |---|---|
 | `Dump.luau` | in-game one-shot dumper. Writes `exec_dump.txt`, `datamodel_map.txt`, `scripts_dump/`, `remote_log.txt`, `dump_manifest.txt`, `dump_progress.txt` to the executor workspace. Leaves remote hooks connected and keeps appending traffic to `remote_log.txt` while you play. |
 | `Tape.luau` | session tape recorder, run after Dump. Writes `session_tape.txt`: state timeline (hp/pos/backpack/leaderstats/attributes/UI), remote traffic (in/out), and markers. |
+| `hooklib.luau` | shared safe `__namecall` hook helper. Loaded by Dump/Tape at runtime (fetched from this repo, cached in `seed_libs/hooklib.luau`). |
+| `Probe.luau` | safe diagnostics: executor globals, method access, hook passthrough test. Writes `probe.txt`. Run it first if a script misbehaves. |
 | `seed-harness/` (Lune project, next) | loads the seed, rebuilds the DataModel, stubs remotes from the captured traffic |
 
 ## Run (in game)
@@ -45,3 +47,22 @@ Server-side scripts (ServerScript/ModuleScript server copy) are not replicated t
 - The remote hooks stay alive after the script returns; that is intended so you can play and capture traffic.
 - Remotes spawned during play (streaming, new rooms) get `OnClientEvent` listeners via `game.DescendantAdded`; outbound calls go through one `__namecall` hook that looks up a `remoteSet` table.
 - If the executor has no `decompile`, the dump falls back to bytecode — decompile it offline with `luau-decompile`/`unluau`.
+
+## Frozen game on Arceus X: cause and fix
+
+Symptom seen on Arceus X (2026-12-29): after running Tape, the game froze and the tape filled with
+`STATE ERR attempt to call a nil value`, while remote lines showed `?` instead of a path.
+
+Cause: on that Arceus X build `hookmetamethod(game, "__namecall", ...)` installs the callback but
+returns `nil` as the original function. The callback then calls `oldNamecall(self, ...)` = nil, so
+every method call on every Instance throws — the whole game stalls. The old Dump/Tape code installed
+that hook without verifying or rolling back.
+
+Fix: both scripts now use `hooklib.luau`, which
+- reads `getrawmetatable(game).__namecall` directly and keeps the original reference;
+- falls back to `hookmetamethod` only to read `old`, and aborts without writing a hook if `old` is not a function;
+- guards against re-entrancy;
+- verifies with `game:GetService("Players")` after installing, and restores the original `__namecall` if anything fails.
+
+Run `Probe.luau` first to see what the executor returns for `hookmetamethod` / `getnamecallmethod`,
+and whether the passthrough hook keeps method calls alive.

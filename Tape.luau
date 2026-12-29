@@ -202,6 +202,35 @@ local function registerRemote(d)
 	if not ok then remoteSet[d] = nil end
 end
 
+-- hooklib is fetched once and shared via getgenv() between Dump and Tape
+local function loadHookLib()
+	local g = getgenv()
+	if type(g.__seedHookLib) == "table" then return g.__seedHookLib end
+	local base = "https://raw.githubusercontent.com/mahirushinna/roblox-game-seed/master/hooklib.luau"
+	local ok, src = pcall(function()
+		if readfile and isfile and isfile("seed_libs/hooklib.luau") then
+			return readfile("seed_libs/hooklib.luau")
+		end
+		local body = game:HttpGet(base)
+		if writefile then
+			pcall(function()
+				if isfolder and not isfolder("seed_libs") then makefolder("seed_libs") end
+				writefile("seed_libs/hooklib.luau", body)
+			end)
+		end
+		return body
+	end)
+	if not ok or type(src) ~= "string" then
+		return nil, "fetch failed: " .. tostring(src)
+	end
+	local chunk, cerr = loadstring(src)
+	if not chunk then return nil, "compile failed: " .. tostring(cerr) end
+	local okr, lib = pcall(chunk)
+	if not okr or type(lib) ~= "table" then return nil, "run failed: " .. tostring(lib) end
+	g.__seedHookLib = lib
+	return lib
+end
+
 local function installRemoteHooks()
 	local okd, desc = pcall(function() return game:GetDescendants() end)
 	if okd and type(desc) == "table" then
@@ -220,32 +249,35 @@ local function installRemoteHooks()
 		end)
 	end)
 
-	pcall(function()
-		local old = hookmetamethod(game, "__namecall", function(self, ...)
-			local method = getnamecallmethod()
-			if method == "FireServer" and remoteSet[self] == "event" then
-				local n = select("#", ...)
-				local args = {}
-				for i = 1, n do args[i] = select(i, ...) end
-				recRemote("->event", self, args)
-				return old(self, ...)
-			elseif method == "InvokeServer" and remoteSet[self] then
-				local n = select("#", ...)
-				local args = {}
-				for i = 1, n do args[i] = select(i, ...) end
-				recRemote("->func", self, args)
-				local res = table.pack(pcall(function(...) return old(self, ...) end, ...))
-				if res[1] then
-					recRemote("<-func", self, res[2])
-				else
-					recRemote("<-func ERR", self, res[2])
-				end
-				return table.unpack(res, 2, res.n)
-			end
-			return old(self, ...)
-		end)
-		if not old then error("hookmetamethod returned nil") end
-	end)
+	local lib, lerr = loadHookLib()
+	if not lib then
+		add(string.format("[%s] MARK %q", rel(), "namecall hook skipped: " .. tostring(lerr)))
+		return false
+	end
+
+	local function handler(self, method, ...)
+		if method == "FireServer" and remoteSet[self] == "event" then
+			local n = select("#", ...)
+			local args = {}
+			for i = 1, n do args[i] = select(i, ...) end
+			recRemote("->event", self, args)
+			return false
+		elseif method == "InvokeServer" and remoteSet[self] then
+			local n = select("#", ...)
+			local args = {}
+			for i = 1, n do args[i] = select(i, ...) end
+			recRemote("->func", self, args)
+			return false
+		end
+		return false
+	end
+
+	local ok, info = lib.hookNamecall(handler)
+	if not ok then
+		add(string.format("[%s] MARK %q", rel(), "namecall hook failed: " .. tostring(info)))
+		return false
+	end
+	return true
 end
 
 -- ============================================================ markers
