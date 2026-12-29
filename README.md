@@ -7,6 +7,7 @@ One-shot dumper for a Roblox game, run from an executor (Arceus X / Delta / ARC 
 | File | Role |
 |---|---|
 | `Dump.luau` | in-game one-shot dumper. Writes `exec_dump.txt`, `datamodel_map.txt`, `scripts_dump/`, `remote_log.txt`, `dump_manifest.txt`, `dump_progress.txt` to the executor workspace. Leaves remote hooks connected and keeps appending traffic to `remote_log.txt` while you play. |
+| `Tape.luau` | session tape recorder, run after Dump. Writes `session_tape.txt`: state timeline (hp/pos/backpack/leaderstats/attributes/UI), remote traffic (in/out), and markers. |
 | `seed-harness/` (Lune project, next) | loads the seed, rebuilds the DataModel, stubs remotes from the captured traffic |
 
 ## Run (in game)
