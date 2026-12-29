@@ -45,7 +45,8 @@ local function dump_executor()
 	say("== IDENTITY ==")
 	local ok, id = pcall(function() return identifyexecutor() end)
 	say("identifyexecutor: " .. tostring(ok and id or ("ERR " .. tostring(id))))
-	say("version: " .. tostring((pcall(function() return getexecutorname and getexecutorname() end))))
+	local okv, ver = pcall(function() return getexecutorname() end)
+	say("version: " .. tostring(okv and ver or "n/a"))
 
 	say("\n== SERVICES (game:GetChildren) ==")
 	local svc = {}
@@ -281,66 +282,61 @@ end
 
 local function installRemoteHooks()
 	local wrapped = {}
+	local fail = 0
 	local okd, desc = pcall(function() return game:GetDescendants() end)
 	if not okd or type(desc) ~= "table" then return "no GetDescendants" end
-	local fail = 0
+
 	for _, d in ipairs(desc) do
 		local ok = pcall(function()
-			if d:IsA("RemoteEvent") then
-				if not wrapped[d] then
-					wrapped[d] = true
-					pcall(function()
-						d.OnClientEvent:Connect(function(...)
-							local n = select("#", ...)
-							local args = {}
-							for i = 1, n do args[i] = select(i, ...) end
-							rec("<-event", d, args)
-						end)
+			if d:IsA("RemoteEvent") and not wrapped[d] then
+				wrapped[d] = true
+				pcall(function()
+					d.OnClientEvent:Connect(function(...)
+						local n = select("#", ...)
+						local args = {}
+						for i = 1, n do args[i] = select(i, ...) end
+						rec("<-event", d, args)
 					end)
-					local okf = pcall(function()
-						if hookmetamethod then
-							local old = d.FireServer
-							if old and not rawget(d, "FireServer") then
-								-- executor interceptors usually available; plain fallback below
-							end
-						end
-					end)
-					pcall(function()
-						local old = d.FireServer
-						if typeof(old) == "function" and not d:GetAttribute("__seed_hooked") then
-							d:SetAttribute("__seed_hooked", true)
-							d.FireServer = newcclosure(function(self, ...)
-								local n = select("#", ...)
-								local args = {}
-								for i = 1, n do args[i] = select(i, ...) end
-								rec("->event", d, args)
-								return old(self, ...)
-							end)
-						end
-					end)
-				end
-			elseif d:IsA("RemoteFunction") then
-				if not wrapped[d] then
-					wrapped[d] = true
-					pcall(function()
-						local old = d.InvokeServer
-						if typeof(old) == "function" then
-							d.InvokeServer = newcclosure(function(self, ...)
-								local n = select("#", ...)
-								local args = {}
-								for i = 1, n do args[i] = select(i, ...) end
-								rec("->func", d, args)
-								local okr, r = pcall(function(...) return old(self, ...) end, ...)
-								if okr then rec("<-func", d, r) else rec("<-func ERR", d, r) end
-								return r
-							end)
-						end
-					end)
-				end
+				end)
+			elseif d:IsA("RemoteFunction") and not wrapped[d] then
+				wrapped[d] = true
 			end
 		end)
 		if not ok then fail += 1 end
 	end
+
+	-- outbound: hook __namecall once, catch FireServer / InvokeServer on any remote
+	local hooked = false
+	pcall(function()
+		local okhm, oldNamecall = pcall(function() return hookmetamethod(game, "__namecall", function(self, ...)
+			local method = getnamecallmethod()
+			if typeof(self) == "Instance" then
+				if method == "FireServer" and self:IsA("RemoteEvent") then
+					local n = select("#", ...)
+					local args = {}
+					for i = 1, n do args[i] = select(i, ...) end
+					rec("->event", self, args)
+					return oldNamecall(self, ...)
+				elseif method == "InvokeServer" and self:IsA("RemoteFunction") then
+					local n = select("#", ...)
+					local args = {}
+					for i = 1, n do args[i] = select(i, ...) end
+					rec("->func", self, args)
+					local res = table.pack(pcall(function(...) return oldNamecall(self, ...) end, ...))
+					if res[1] then
+						rec("<-func", self, res[2])
+					else
+						rec("<-func ERR", self, res[2])
+					end
+					return table.unpack(res, 2, res.n)
+				end
+			end
+			return oldNamecall(self, ...)
+		end) end)
+		if okhm then hooked = true end
+	end)
+
+	if not hooked then return "partial (onclient only, namecall hook failed)" end
 	return string.format("ok (fail=%d)", fail)
 end
 
