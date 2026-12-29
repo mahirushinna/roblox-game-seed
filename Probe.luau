@@ -97,41 +97,50 @@ test("TextChatService.SendingMessage", function()
 	return typeof(tcs) .. " SendingMessage=" .. typeof(tcs.SendingMessage)
 end)
 
-say("\n== HOOK TEST (passthrough, guarded) ==")
-local gm = nil
-if genv then gm = genv.getnamecallmethod end
-if gm == nil then
-	pcall(function() gm = getnamecallmethod end)
+say("\n== HOOK SURFACE (no hook installed here) ==")
+for _, n in ipairs({ "getnamecallmethod", "hookmetamethod", "getrawmetatable", "setrawmetatable", "setreadonly", "isreadonly" }) do
+	local v = nil
+	if genv then v = genv[n] end
+	if v == nil then pcall(function() v = loadstring("return " .. n)() end) end
+	say(string.format("  %-18s %s", n, typeof(v)))
 end
-say("getnamecallmethod: " .. typeof(gm))
-local hm = nil
-if genv then hm = genv.hookmetamethod end
-if hm == nil then pcall(function() hm = hookmetamethod end) end
-say("hookmetamethod: " .. typeof(hm))
 
-if typeof(hm) == "function" then
-	local calls, errs, lastErr = 0, 0, nil
-	local old = nil
-	local okh, herr = pcall(function()
-		old = hm(game, "__namecall", function(self, ...)
-			calls += 1
-			local method = nil
-			if typeof(gm) == "function" then
-				local okm, m = pcall(gm)
-				if okm then method = m else errs += 1; lastErr = tostring(m) end
-			end
-			return old(self, ...)
-		end)
-	end)
-	say("install hook: " .. (okh and ("ok, old=" .. typeof(old)) or ("FAIL " .. errline(herr))))
-	if okh and old ~= nil then
-		local t1 = test("after hook: game:GetService('Players')", function() return game:GetService("Players") ~= nil end)
-		local t2 = test("after hook: game:GetChildren()", function() return #game:GetChildren() >= 0 end)
-		local t3 = test("after hook: lp:GetFullName()", function() return lp and lp:GetFullName() or "no lp" end)
-		say(string.format("hook stats: calls=%d errs=%d lastErr=%s", calls, errs, tostring(lastErr)))
+-- read-only probe: what does the raw metatable expose?
+local rawNC = nil
+if genv and typeof(genv.getrawmetatable) == "function" then
+	local okr, mt = pcall(genv.getrawmetatable, game)
+	if okr and type(mt) == "table" then
+		local okn, nc = pcall(function() return mt.__namecall end)
+		say("raw metatable __namecall: " .. (okn and typeof(nc) or ("ERR " .. tostring(nc))))
+		if okn then rawNC = nc end
+	else
+		say("getrawmetatable(game): FAIL " .. tostring(mt))
 	end
 else
-	say("hook test skipped: hookmetamethod unavailable")
+	say("getrawmetatable unavailable")
+end
+
+-- safe hook test: only via hooklib, which never calls a nil original
+say("\n== HOOKLIB TEST (installs + verifies + unhooks) ==")
+local okhl, hlib = pcall(function()
+	return loadstring(game:HttpGet("https://raw.githubusercontent.com/mahirushinna/roblox-game-seed/master/hooklib.luau"))()
+end)
+if not okhl or type(hlib) ~= "table" or typeof(hlib.hookNamecall) ~= "function" then
+	say("hooklib load: FAIL " .. tostring(hlib))
+else
+	local seen = {}
+	local okh, info, unhook = hlib.hookNamecall(function(self, method, ...)
+		seen[#seen + 1] = tostring(method)
+		return false
+	end)
+	say("hookNamecall: ok=" .. tostring(okh) .. " info=" .. tostring(info))
+	local t1 = test("after hook: game:GetService('Players')", function() return game:GetService("Players") ~= nil end)
+	local t2 = test("after hook: lp:GetFullName()", function() return lp and lp:GetFullName() or "no lp" end)
+	say("hook observed methods: " .. table.concat(seen, ","))
+	if typeof(unhook) == "function" then
+		unhook()
+		test("after unhook: game:GetService('Players')", function() return game:GetService("Players") ~= nil end)
+	end
 end
 
 local text = table.concat(out, "\n")
