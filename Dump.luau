@@ -271,12 +271,32 @@ local function describe(v, depth)
 	return tostring(v)
 end
 
+-- live log: appended to remote_log.txt on every call so the file grows while you play
+local LOG_FILE = "remote_log.txt"
+local logFails = 0
+
+local function logAppend(line)
+	if appendfile then
+		local ok = pcall(function() appendfile(LOG_FILE, line .. "\n") end)
+		if ok then return true end
+		logFails += 1
+	end
+	return false
+end
+
+local function logInit()
+	pcall(function()
+		writefile(LOG_FILE, "# remote traffic log — started " .. os.date("!%Y-%m-%d %H:%M:%S UTC") .. "\n")
+	end)
+end
+
 local function rec(kind, inst, arg)
 	local ok, p = pcall(function() return inst:GetFullName() end)
 	local path = ok and p or "?"
-	local line = string.format("[%s] %s %s", kind, path, describe(arg))
+	local line = string.format("[+%s] [%s] %s %s", now(), kind, path, describe(arg))
 	remoteLog[#remoteLog + 1] = line
 	print(line)
+	logAppend(line)
 	if #remoteLog > remoteLogCap then table.remove(remoteLog, 1) end
 end
 
@@ -306,9 +326,26 @@ local function installRemoteHooks()
 	end
 
 	-- outbound: hook __namecall once, catch FireServer / InvokeServer on any remote
+	-- remotes spawned after the hook is installed (streaming, new rooms, etc.)
+	pcall(function()
+		game.DescendantAdded:Connect(function(d)
+			pcall(function()
+				if d:IsA("RemoteEvent") and not wrapped[d] then
+					wrapped[d] = true
+					d.OnClientEvent:Connect(function(...)
+						local n = select("#", ...)
+						local args = {}
+						for i = 1, n do args[i] = select(i, ...) end
+						rec("<-event", d, args)
+					end)
+				end
+			end)
+		end)
+	end)
+
 	local hooked = false
 	pcall(function()
-		local okhm, oldNamecall = pcall(function() return hookmetamethod(game, "__namecall", function(self, ...)
+		local oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
 			local method = getnamecallmethod()
 			if typeof(self) == "Instance" then
 				if method == "FireServer" and self:IsA("RemoteEvent") then
@@ -332,8 +369,8 @@ local function installRemoteHooks()
 				end
 			end
 			return oldNamecall(self, ...)
-		end) end)
-		if okhm then hooked = true end
+		end)
+		if oldNamecall then hooked = true end
 	end)
 
 	if not hooked then return "partial (onclient only, namecall hook failed)" end
@@ -358,10 +395,12 @@ local idxTxt, nscripts = dump_scripts(2000)
 
 -- 4) remote hooks (stay installed after this script returns)
 if mode == "all" then
+	logInit()
 	remoteHookNote = installRemoteHooks()
 end
 
 note("remote hooks: %s", remoteHookNote)
+note("live log: %s (appendfile=%s)", LOG_FILE, tostring(appendfile ~= nil and "yes" or "no"))
 
 local manifest = table.concat({
 	"seed-dump manifest",
