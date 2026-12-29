@@ -1,30 +1,38 @@
 # roblox-game-seed
 
-One-shot dumper for a Roblox game, run from an executor (Delta / ARC / Solara ...). It builds a seed: executor info, DataModel tree, client script sources/bytecode, and RemoteEvent/RemoteFunction traffic. The seed is then replayed offline in **Lune** to test script logic without touching the live client.
+One-shot dumper for a Roblox game, run from an executor (Arceus X / Delta / ARC / Solara ...). It builds a seed: executor info, DataModel tree, client script sources/bytecode, and RemoteEvent/RemoteFunction traffic. The seed is then replayed offline in **Lune** to test script logic without touching the live client.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `Dump.luau` | in-game one-shot dumper. Writes `exec_dump.txt`, `datamodel_map.txt`, `scripts_dump/`, `remote_log.txt`, `dump_manifest.txt` to the executor workspace. Leaves remote hooks connected and keeps appending traffic to `remote_log.txt` while you play. |
+| `Dump.luau` | in-game one-shot dumper. Writes `exec_dump.txt`, `datamodel_map.txt`, `scripts_dump/`, `remote_log.txt`, `dump_manifest.txt`, `dump_progress.txt` to the executor workspace. Leaves remote hooks connected and keeps appending traffic to `remote_log.txt` while you play. |
 | `seed-harness/` (Lune project, next) | loads the seed, rebuilds the DataModel, stubs remotes from the captured traffic |
 
 ## Run (in game)
 
 1. Join the game. Optionally walk to the target area first so the client streams it in.
 2. Paste `Dump.luau` into the executor and run.
-3. Wait for `== DONE ==`. Output files appear in the executor's workspace folder (commonly the app's files dir, e.g. `.../Delta/workspace/` or the executor's `workspace/`).
-4. Play as normal: every RemoteEvent/RemoteFunction call (in and out) is appended live to `remote_log.txt` as it happens.
+3. Wait for `== DONE ==`. Output files appear in the executor's workspace folder (Arceus X: `/storage/emulated/0/Arceus X/Workspace`).
+4. Play as normal: every RemoteEvent/RemoteFunction call (in and out) is buffered and flushed to `remote_log.txt` every ~0.35s.
 5. Pull the files off the phone: copy `scripts_dump/` + the `.txt` files.
 
-Optional: pass a mode string — `Dump.luau("all")` is the default. `Dump.luau("map")` skips script dumping and only writes `datamodel_map.txt`.
+Modes: `Dump.luau("all")` default; `Dump.luau("map")` only writes `datamodel_map.txt`.
+Tune caps: `Dump.luau({ maxNodes = 6000, mapSeconds = 30, maxScripts = 200, scriptsSeconds = 30 })`.
+
+## Staying responsive
+
+v3 runs in slices: the tree walk yields every ~30ms, the script dump yields after each script, and both passes have wall-clock budgets (default 45s each) plus node/script caps. `dump_progress.txt` shows the current stage. Remote traffic is buffered in memory and flushed by a background `task.spawn` loop (flush on script exit too), so a busy FireServer stream never blocks the game.
+
+After it finishes, `getgenv().SeedDump` gives you `flush()` and `scan(maxNodes, seconds)` (writes `datamodel_map_2.txt`) if you want to rescan a newly streamed area.
 
 ## Outputs
 
 - `exec_dump.txt` — executor identity, services present, getgenv/getrenv diff, globals, gc/module counts, place ids, StreamingEnabled.
-- `datamodel_map.txt` — indented `ClassName "Name" [flags]` tree, flags: `pos`, `size`, `humanoid`, `prompt`, `src=Nb`, `disabled`, `attrs{...}`. Capped at 12000 nodes / 20s.
+- `datamodel_map.txt` — indented `ClassName "Name" [flags]` tree, flags: `pos`, `size`, `humanoid`, `prompt`, `src=Nb`, `disabled`, `attrs{...}`. Capped by `maxNodes` / `mapSeconds`; a truncation line is appended if hit.
 - `scripts_dump/NNN_<name>.luau` — decompiled source when the executor has a decompiler; otherwise `.luauc` bytecode or `.luau` source. `scripts_dump/_index.txt` lists tag (decompiled/bytecode/source/failed), class, full path, size.
-- `remote_log.txt` — live, append-only traffic log. One line per call: `[+time] [kind] FullPath args`. Kinds: `->event` FireServer, `<-event` OnClientEvent, `->func` InvokeServer, `<-func` / `<-func ERR` result. Grows while you play; if the executor lacks `appendfile`, lines only go to console.
+- `remote_log.txt` — live, append-only traffic log. One line per call: `[+time] [kind] FullPath args`. Kinds: `->event` FireServer, `<-event` OnClientEvent, `->func` InvokeServer, `<-func` / `<-func ERR` result. Flushed every ~0.35s; falls back to `readfile`+`writefile` if the executor lacks `appendfile`.
+- `dump_progress.txt` — last stage/progress line.
 - `dump_manifest.txt` — what was collected, how long it took, whether appendfile is available.
 
 ## What it cannot get
@@ -34,5 +42,5 @@ Server-side scripts (ServerScript/ModuleScript server copy) are not replicated t
 ## Notes
 
 - The remote hooks stay alive after the script returns; that is intended so you can play and capture traffic.
-- Remotes spawned during play (streaming, new rooms) get `OnClientEvent` listeners via `game.DescendantAdded`; outbound calls go through one `__namecall` hook so no per-remote wrapping is needed.
+- Remotes spawned during play (streaming, new rooms) get `OnClientEvent` listeners via `game.DescendantAdded`; outbound calls go through one `__namecall` hook that looks up a `remoteSet` table.
 - If the executor has no `decompile`, the dump falls back to bytecode — decompile it offline with `luau-decompile`/`unluau`.

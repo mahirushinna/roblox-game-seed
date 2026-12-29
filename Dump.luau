@@ -3,8 +3,11 @@
 -- Collects: executor identity/globals, DataModel tree, client scripts
 -- (decompiled / bytecode / source), and RemoteEvent/RemoteFunction traffic.
 -- Writes plain text files to the executor workspace (same folder as this script).
-
-local dump = {}
+--
+-- v3: runs in slices with task.wait() so the game stays responsive while
+-- dumping. Map/script passes have wall-clock budgets and node caps.
+-- Remote traffic is buffered in memory and flushed to disk every ~0.35s
+-- by a background task, so a FireServer stream cannot stall the game.
 
 local startClock = os.clock()
 local summary = {}
@@ -12,33 +15,39 @@ local summary = {}
 local function now() return string.format("%.2fs", os.clock() - startClock) end
 local function note(fmt, ...) summary[#summary + 1] = string.format(fmt, ...) end
 
--- utf8-safe truncation for binary blobs (bytecode)
-local function truncateUtf8(s, n)
-	if #s <= n then return s end
-	local cut = n
-	for _ = 1, 4 do
-		if cut <= 0 then break end
-		local ok = pcall(function() return utf8.len(s, 1, cut) end)
-		if ok then break end
-		cut -= 1
-	end
-	local ok2, len = pcall(function() return utf8.len(s, 1, cut) end)
-	if ok2 and len then
-		return string.sub(s, 1, cut)
-	end
-	return string.sub(s, 1, n)
+-- monotonic seconds: Roblox `time()` if present, else os.clock()
+local function nowsec()
+	local ok, t = pcall(function() return time() end)
+	if ok and type(t) == "number" then return t end
+	return os.clock()
 end
 
-local function stripComments(s)
-	if type(s) ~= "string" then return s end
-	-- long comment blocks then line comments
-	s = s:gsub("%-%-%[(=*)%[.-%]%1%]", "")
-	s = s:gsub("%-%-[^\n]*", "")
-	return s
+-- yield one scheduler step (returns the thread to the game for a frame)
+local function yield(sec)
+	local ok = pcall(function() task.wait(sec or 0) end)
+	if not ok then pcall(function() wait(sec or 0) end) end
 end
 
--- ============================================================ executor
-local function dump_executor()
+local function progress(stage, msg)
+	local line = string.format("[%s] %s: %s", now(), stage, msg)
+	pcall(function() writefile("dump_progress.txt", line) end)
+end
+
+local function writeOut(name, text)
+	local ok, err = pcall(function() writefile(name, text) end)
+	if not ok then note("write failed %s: %s", name, tostring(err)) end
+	return ok
+end
+
+local function safeFileName(s, maxLen)
+	local p = tostring(s):gsub("[^%w_%-%.]", "_")
+	if #p > (maxLen or 120) then p = string.sub(p, -maxLen) end
+	if #p == 0 then p = "x" end
+	return p
+end
+
+-- ============================================================ executor info
+local function dumpExecutor()
 	local lines = {}
 	local function say(s) lines[#lines + 1] = tostring(s) end
 
@@ -46,7 +55,7 @@ local function dump_executor()
 	local ok, id = pcall(function() return identifyexecutor() end)
 	say("identifyexecutor: " .. tostring(ok and id or ("ERR " .. tostring(id))))
 	local okv, ver = pcall(function() return getexecutorname() end)
-	say("version: " .. tostring(okv and ver or "n/a"))
+	say("getexecutorname: " .. tostring(okv and ver or "n/a"))
 
 	say("\n== SERVICES (game:GetChildren) ==")
 	local svc = {}
@@ -81,16 +90,6 @@ local function dump_executor()
 	table.sort(fn)
 	say("  " .. table.concat(fn, ", "))
 
-	say("\n== GC / LOADED MODULES ==")
-	local okgc, gc = pcall(function() return getgc(false) end)
-	say("  #getgc(false) = " .. tostring(okgc and #gc or "ERR"))
-	local okl, mods = pcall(getloadedmodules)
-	if okl and type(mods) == "table" then
-		for _, m in pairs(mods) do
-			pcall(function() say("  module: " .. tostring(m.Name) .. " (" .. tostring(m) .. ")") end)
-		end
-	end
-
 	say("\n== GAME INFO ==")
 	say("  PlaceId: " .. tostring(game.PlaceId))
 	say("  GameId: " .. tostring(game.GameId))
@@ -104,153 +103,196 @@ local function dump_executor()
 		say("  StreamingEnabled: " .. tostring(oks and s))
 	end
 
-	local out = table.concat(lines, "\n")
-	print(out)
-	return out
-end
+	yield(0)
+	say("\n== GC ==")
+	local okgc, gc = pcall(function() return getgc(false) end)
+	say("  #getgc(false) = " .. tostring(okgc and #gc or "ERR"))
+	gc = nil
 
--- ============================================================ datamodel map
-local function dump_map(maxNodes, budget)
-	maxNodes = maxNodes or 12000
-	local lines, count = {}, 0
-
-	local function walk(root, depth)
-		for _, inst in ipairs(root:GetChildren()) do
-			if count >= maxNodes or os.clock() > budget then return end
-			count += 1
-
-			local okc, cls = pcall(function() return inst.ClassName end)
-			cls = okc and cls or "?"
-			local okn, nm = pcall(function() return inst.Name end)
-			nm = okn and nm or "?"
-
-			local flags = {}
-			if inst:IsA("BasePart") then
-				local okp, p = pcall(function() return inst.Position end)
-				local oks, s = pcall(function() return inst.Size end)
-				if okp and oks and typeof(p) == "Vector3" and typeof(s) == "Vector3" then
-					flags[#flags + 1] = string.format("pos=(%.0f,%.0f,%.0f)", p.X, p.Y, p.Z)
-					flags[#flags + 1] = string.format("size=(%.0f,%.0f,%.0f)", s.X, s.Y, s.Z)
-				end
-			end
-			if inst:IsA("Model") then
-				local okh, h = pcall(function() return inst:FindFirstChildOfClass("Humanoid") end)
-				if okh and h then flags[#flags + 1] = "humanoid" end
-			end
-			local okpr, pr = pcall(function() return inst:FindFirstChildOfClass("ProximityPrompt") end)
-			if okpr and pr then flags[#flags + 1] = "prompt" end
-			if inst:IsA("LuaSourceContainer") then
-				local oksrc, src = pcall(function() return inst.Source end)
-				if oksrc and type(src) == "string" then
-					flags[#flags + 1] = "src=" .. #src .. "b"
-				else
-					flags[#flags + 1] = "src=?"
-				end
-				local okd, d = pcall(function() return inst.Disabled end)
-				if okd and d then flags[#flags + 1] = "disabled" end
-			end
-			local okat, at = pcall(function() return inst:GetAttributes() end)
-			if okat and type(at) == "table" then
-				local parts, n = {}, 0
-				for k, v in pairs(at) do
-					n += 1
-					if n > 12 then parts[#parts + 1] = "..." break end
-					parts[#parts + 1] = tostring(k) .. "=" .. tostring(v):gsub("\n", " ")
-				end
-				if #parts > 0 then flags[#flags + 1] = "attrs{" .. table.concat(parts, ",") .. "}" end
-			end
-
-			lines[#lines + 1] = string.rep("  ", depth) .. cls .. ' "' .. tostring(nm):gsub('"', "'") .. '"'
-				.. (#flags > 0 and (" [" .. table.concat(flags, " ") .. "]") or "")
-			walk(inst, depth + 1)
+	yield(0)
+	say("\n== LOADED MODULES ==")
+	local okl, mods = pcall(function() return getloadedmodules() end)
+	if okl and type(mods) == "table" then
+		for _, m in pairs(mods) do
+			pcall(function() say("  module: " .. tostring(m.Name)) end)
 		end
 	end
 
-	walk(game, 0)
-	if count >= maxNodes then
-		lines[#lines + 1] = "...TRUNCATED at " .. count .. " nodes"
+	return table.concat(lines, "\n")
+end
+
+-- ============================================================ datamodel tree
+-- One traversal produces: indented map lines, LuaSourceContainer list, remote list.
+local function nodeLine(inst, depth)
+	local cls = inst.ClassName
+	local nm = inst.Name
+	local flags = {}
+
+	if inst:IsA("BasePart") then
+		local p, s = inst.Position, inst.Size
+		flags[#flags + 1] = string.format("pos=(%.0f,%.0f,%.0f)", p.X, p.Y, p.Z)
+		flags[#flags + 1] = string.format("size=(%.0f,%.0f,%.0f)", s.X, s.Y, s.Z)
 	end
-	note("map: %d nodes", count)
-	return table.concat(lines, "\n"), count
+	if inst:IsA("Model") and inst:FindFirstChildOfClass("Humanoid") then
+		flags[#flags + 1] = "humanoid"
+	end
+	if inst:FindFirstChildOfClass("ProximityPrompt") then
+		flags[#flags + 1] = "prompt"
+	end
+	if inst:IsA("LuaSourceContainer") then
+		local src = inst.Source
+		if type(src) == "string" then
+			flags[#flags + 1] = "src=" .. #src .. "b"
+		else
+			flags[#flags + 1] = "src=?"
+		end
+		if inst.Disabled then flags[#flags + 1] = "disabled" end
+	end
+	local at = inst:GetAttributes()
+	if type(at) == "table" then
+		local parts, n = {}, 0
+		for k, v in pairs(at) do
+			n += 1
+			if n > 12 then parts[#parts + 1] = "..." break end
+			parts[#parts + 1] = tostring(k) .. "=" .. tostring(v):gsub("\n", " ")
+		end
+		if #parts > 0 then flags[#flags + 1] = "attrs{" .. table.concat(parts, ",") .. "}" end
+	end
+
+	local line = string.rep("  ", depth) .. cls .. ' "' .. tostring(nm):gsub('"', "'") .. '"'
+	if #flags > 0 then line ..= " [" .. table.concat(flags, " ") .. "]" end
+	return line, cls, nm
+end
+
+local function buildTree(maxNodes, secondsBudget)
+	local t0 = nowsec()
+	local deadline = t0 + secondsBudget
+	local lines = {}
+	local scripts, remotes = {}, {}
+	local stack = { { inst = game, depth = -1, path = "" } }
+	local count = 0
+	local truncated = false
+	local lastYield = t0
+	local lastProg = t0
+
+	while #stack > 0 do
+		local e = table.remove(stack)
+		local inst = e.inst
+
+		if e.depth >= 0 then
+			if count >= maxNodes then truncated = true break end
+			count += 1
+
+			local okL, line, cls = pcall(nodeLine, inst, e.depth)
+			if okL then
+				lines[#lines + 1] = line
+				if cls == "LuaSourceContainer" or cls == "LocalScript" or cls == "ModuleScript" or cls == "Script" then
+					scripts[#scripts + 1] = { inst = inst, path = e.path }
+				elseif cls == "RemoteEvent" or cls == "RemoteFunction" then
+					remotes[#remotes + 1] = inst
+				end
+			else
+				lines[#lines + 1] = string.rep("  ", e.depth) .. '? "<error>"'
+			end
+		end
+
+		if count < maxNodes then
+			local okk, kids = pcall(function() return inst:GetChildren() end)
+			if okk and type(kids) == "table" then
+				for i = #kids, 1, -1 do
+					local kid = kids[i]
+					local kname = "?"
+					pcall(function() kname = kid.Name end)
+					stack[#stack + 1] = {
+						inst = kid,
+						depth = e.depth + 1,
+						path = e.path .. "/" .. tostring(kname),
+					}
+				end
+			end
+		end
+
+		local t = nowsec()
+		if t - lastYield >= 0.03 then
+			yield(0)
+			lastYield = nowsec()
+			if t >= deadline then truncated = true break end
+			if t - lastProg >= 2 then
+				progress("map", string.format("%d nodes, %d scripts, %d remotes", count, #scripts, #remotes))
+				lastProg = t
+			end
+		end
+	end
+
+	return lines, scripts, remotes, truncated, count
 end
 
 -- ============================================================ scripts
-local function dump_scripts(maxScripts)
-	maxScripts = maxScripts or 2000
-	local outdir = "scripts_dump"
+local function dumpScripts(scripts, maxScripts, secondsBudget, outdir)
+	local t0 = nowsec()
+	local deadline = t0 + secondsBudget
 	pcall(function() if not isfolder(outdir) then makefolder(outdir) end end)
 
 	local index = {}
 	local got = 0
-	local function safeName(i, inst)
-		local p = inst:GetFullName():gsub("[^%w_%-%.]", "_")
-		if #p > 120 then p = string.sub(p, -120) end
-		return string.format("%03d_%s", i, p)
-	end
+	local lastProg = t0
 
-	local function try(label, fn)
+	local function try(fn)
 		local ok, v = pcall(fn)
 		if ok and type(v) == "string" and #v > 0 then return v end
 		return nil
 	end
 
-	-- gather sources: prefer game:GetDescendants, fallback to getinstances gc scan
-	local list = {}
-	local okd, desc = pcall(function() return game:GetDescendants() end)
-	if okd and type(desc) == "table" then
-		for _, inst in ipairs(desc) do
-			local okc = pcall(function() return inst:IsA("LuaSourceContainer") end)
-			if okc and inst:IsA("LuaSourceContainer") then list[#list + 1] = inst end
-		end
-	else
-		local okg, gc = pcall(function() return getgc(false) end)
-		if okg then
-			for _, v in ipairs(gc) do
-				local oki, inst = pcall(function() return v end)
-				if oki and typeof(inst) == "Instance" then
-					local okl = pcall(function() return inst:IsA("LuaSourceContainer") end)
-					if okl and inst:IsA("LuaSourceContainer") then list[#list + 1] = inst end
-				end
-			end
-		end
-	end
-
-	for i, inst in ipairs(list) do
+	for i, s in ipairs(scripts) do
 		if i > maxScripts then break end
+		if nowsec() > deadline then break end
+
+		local inst = s.inst
 		local cls = "?"
 		pcall(function() cls = inst.ClassName end)
 
 		local body, tag
-		local d = try("decompile", function() return decompile(inst) end)
+		local d = try(function() return decompile(inst) end)
 		if d then body, tag = d, "decompiled" end
 		if not body then
-			local b = try("bytecode", function() return getscriptbytecode(inst) end)
+			local b = try(function() return getscriptbytecode(inst) end)
 			if b then body, tag = b, "bytecode" end
 		end
 		if not body then
-			local s = try("source", function() return inst.Source end)
-			if s then body, tag = s, "source" end
+			local src = try(function() return inst.Source end)
+			if src then body, tag = src, "source" end
 		end
+
+		local full = s.path
+		pcall(function() full = inst:GetFullName() end)
 
 		if body then
 			got += 1
-			local fname = safeName(i, inst) .. "." .. (tag == "bytecode" and "luauc" or "luau")
+			local fname = string.format("%03d_%s.%s", i, safeFileName(full, 110), tag == "bytecode" and "luauc" or "luau")
 			pcall(function() writefile(outdir .. "/" .. fname, body) end)
-			index[#index + 1] = string.format("%s\t%s\t%s\t%d", tag, cls, inst:GetFullName(), #body)
+			index[#index + 1] = string.format("%s\t%s\t%s\t%d", tag, cls, full, #body)
 		else
-			index[#index + 1] = string.format("failed\t%s\t%s\t-", cls, inst:GetFullName())
+			index[#index + 1] = string.format("failed\t%s\t%s\t-", cls, full)
+		end
+
+		yield(0)
+		local t = nowsec()
+		if t - lastProg >= 2 then
+			progress("scripts", string.format("%d/%d, got %d", i, #scripts, got))
+			lastProg = t
 		end
 	end
 
 	local idx = table.concat(index, "\n")
 	pcall(function() writefile(outdir .. "/_index.txt", idx) end)
-	note("scripts: %d dumped / %d found", got, #list)
 	return idx, got
 end
 
 -- ============================================================ remote hooks
-local remoteLog, remoteLogCap = {}, 4000
-local remoteHookNote = "installed"
+local LOG_FILE = "remote_log.txt"
+local remoteBuf = {}
+local remoteBufCap = 4000
+local remoteFlushed, remoteDropped = 0, 0
 
 local function describe(v, depth)
 	depth = depth or 0
@@ -271,102 +313,120 @@ local function describe(v, depth)
 	return tostring(v)
 end
 
--- live log: appended to remote_log.txt on every call so the file grows while you play
-local LOG_FILE = "remote_log.txt"
-local logFails = 0
-
-local function logAppend(line)
-	if appendfile then
-		local ok = pcall(function() appendfile(LOG_FILE, line .. "\n") end)
-		if ok then return true end
-		logFails += 1
-	end
-	return false
-end
-
-local function logInit()
-	pcall(function()
-		writefile(LOG_FILE, "# remote traffic log — started " .. os.date("!%Y-%m-%d %H:%M:%S UTC") .. "\n")
-	end)
-end
-
 local function rec(kind, inst, arg)
 	local ok, p = pcall(function() return inst:GetFullName() end)
 	local path = ok and p or "?"
 	local line = string.format("[+%s] [%s] %s %s", now(), kind, path, describe(arg))
-	remoteLog[#remoteLog + 1] = line
-	print(line)
-	logAppend(line)
-	if #remoteLog > remoteLogCap then table.remove(remoteLog, 1) end
+	if #remoteBuf >= remoteBufCap then
+		remoteDropped += 1
+		return
+	end
+	remoteBuf[#remoteBuf + 1] = line
 end
 
-local function installRemoteHooks()
-	local wrapped = {}
-	local fail = 0
-	local okd, desc = pcall(function() return game:GetDescendants() end)
-	if not okd or type(desc) ~= "table" then return "no GetDescendants" end
+-- append text to remote_log.txt: appendfile first, readfile+writefile fallback
+local function appendText(file, text)
+	if appendfile then
+		if pcall(appendfile, file, text) then return true end
+	end
+	if readfile and writefile then
+		local old = ""
+		pcall(function() old = readfile(file) or "" end)
+		if pcall(writefile, file, old .. text) then return true end
+	end
+	return false
+end
 
-	for _, d in ipairs(desc) do
-		local ok = pcall(function()
-			if d:IsA("RemoteEvent") and not wrapped[d] then
-				wrapped[d] = true
-				pcall(function()
-					d.OnClientEvent:Connect(function(...)
-						local n = select("#", ...)
-						local args = {}
-						for i = 1, n do args[i] = select(i, ...) end
-						rec("<-event", d, args)
-					end)
-				end)
-			elseif d:IsA("RemoteFunction") and not wrapped[d] then
-				wrapped[d] = true
+local function flushRemoteLog()
+	if #remoteBuf == 0 then return end
+	local chunk = table.concat(remoteBuf, "\n") .. "\n"
+	remoteBuf = {}
+	if appendText(LOG_FILE, chunk) then
+		remoteFlushed += #chunk
+	end
+end
+
+local function logInit()
+	if writefile then
+		pcall(function()
+			writefile(LOG_FILE, "# remote traffic log — started " .. os.date("!%Y-%m-%d %H:%M:%S UTC") .. "\n")
+		end)
+	end
+end
+
+-- background flush task: ~every 0.35s, keeps hook path cheap
+local function startFlushLoop()
+	local ok = pcall(function()
+		task.spawn(function()
+			while true do
+				task.wait(0.35)
+				pcall(flushRemoteLog)
 			end
 		end)
-		if not ok then fail += 1 end
+	end)
+	if not ok then note("flush loop failed to start") end
+end
+
+local remoteSet = {}
+local function registerRemote(d)
+	if remoteSet[d] ~= nil then return end
+	local ok = pcall(function()
+		if d:IsA("RemoteEvent") then
+			remoteSet[d] = "event"
+			d.OnClientEvent:Connect(function(...)
+				local n = select("#", ...)
+				local args = {}
+				for i = 1, n do args[i] = select(i, ...) end
+				rec("<-event", d, args)
+			end)
+		elseif d:IsA("RemoteFunction") then
+			remoteSet[d] = "func"
+		end
+	end)
+	if not ok then remoteSet[d] = nil end
+end
+
+local function installRemoteHooks(remotes)
+	local fail = 0
+	for _, d in ipairs(remotes) do
+		pcall(registerRemote, d)
 	end
 
-	-- outbound: hook __namecall once, catch FireServer / InvokeServer on any remote
-	-- remotes spawned after the hook is installed (streaming, new rooms, etc.)
+	-- remotes spawned later (streaming, new zones)
 	pcall(function()
 		game.DescendantAdded:Connect(function(d)
 			pcall(function()
-				if d:IsA("RemoteEvent") and not wrapped[d] then
-					wrapped[d] = true
-					d.OnClientEvent:Connect(function(...)
-						local n = select("#", ...)
-						local args = {}
-						for i = 1, n do args[i] = select(i, ...) end
-						rec("<-event", d, args)
-					end)
+				if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+					registerRemote(d)
 				end
 			end)
 		end)
 	end)
 
+	-- outbound: one __namecall hook; remoteSet is a table lookup so non-remote
+	-- namecalls pay one table read only
 	local hooked = false
 	pcall(function()
 		local oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
 			local method = getnamecallmethod()
-			if typeof(self) == "Instance" then
-				if method == "FireServer" and self:IsA("RemoteEvent") then
-					local n = select("#", ...)
-					local args = {}
-					for i = 1, n do args[i] = select(i, ...) end
-					rec("->event", self, args)
-					return oldNamecall(self, ...)
-				elseif method == "InvokeServer" and self:IsA("RemoteFunction") then
-					local n = select("#", ...)
-					local args = {}
-					for i = 1, n do args[i] = select(i, ...) end
-					rec("->func", self, args)
-					local res = table.pack(pcall(function(...) return oldNamecall(self, ...) end, ...))
-					if res[1] then
-						rec("<-func", self, res[2])
-					else
-						rec("<-func ERR", self, res[2])
-					end
-					return table.unpack(res, 2, res.n)
+			if method == "FireServer" and remoteSet[self] == "event" then
+				local n = select("#", ...)
+				local args = {}
+				for i = 1, n do args[i] = select(i, ...) end
+				rec("->event", self, args)
+				return oldNamecall(self, ...)
+			elseif method == "InvokeServer" and remoteSet[self] then
+				local n = select("#", ...)
+				local args = {}
+				for i = 1, n do args[i] = select(i, ...) end
+				rec("->func", self, args)
+				local res = table.pack(pcall(function(...) return oldNamecall(self, ...) end, ...))
+				if res[1] then
+					rec("<-func", self, res[2])
+				else
+					rec("<-func ERR", self, res[2])
 				end
+				return table.unpack(res, 2, res.n)
 			end
 			return oldNamecall(self, ...)
 		end)
@@ -378,25 +438,59 @@ local function installRemoteHooks()
 end
 
 -- ============================================================ main
-local args = ...
-local mode = "all"
-if typeof(args) == "string" and args ~= "" then mode = args end
+local rawArgs = ...
+local cfg = {
+	mode = "all",         -- "all" or "map"
+	maxNodes = 12000,
+	mapSeconds = 45,
+	maxScripts = 400,
+	scriptsSeconds = 45,
+}
+if typeof(rawArgs) == "string" and rawArgs ~= "" then
+	cfg.mode = rawArgs
+elseif typeof(rawArgs) == "table" then
+	for k, v in pairs(rawArgs) do
+		if k == "mode" then cfg.mode = tostring(v)
+		elseif k == "maxNodes" then cfg.maxNodes = tonumber(v) or cfg.maxNodes
+		elseif k == "mapSeconds" then cfg.mapSeconds = tonumber(v) or cfg.mapSeconds
+		elseif k == "maxScripts" then cfg.maxScripts = tonumber(v) or cfg.maxScripts
+		elseif k == "scriptsSeconds" then cfg.scriptsSeconds = tonumber(v) or cfg.scriptsSeconds
+		end
+	end
+end
 
 -- 1) executor
-local execTxt = dump_executor()
-pcall(function() writefile("exec_dump.txt", execTxt) end)
+progress("executor", "start")
+local execTxt = dumpExecutor()
+writeOut("exec_dump.txt", execTxt)
+progress("executor", "done " .. now())
+yield(0)
 
--- 2) map (bounded by node cap + time budget)
-local mapTxt, _ = dump_map(12000, os.clock() + 20)
-pcall(function() writefile("datamodel_map.txt", mapTxt) end)
+-- 2) tree (bounded by node cap + wall-clock budget)
+progress("map", "start")
+local mapLines, scriptsFound, remotes, truncated, nodeCount = buildTree(cfg.maxNodes, cfg.mapSeconds)
+local mapTxt = table.concat(mapLines, "\n")
+if truncated then mapTxt ..= "\n...TRUNCATED (cap " .. tostring(cfg.maxNodes) .. " nodes / " .. tostring(cfg.mapSeconds) .. "s)\n" end
+writeOut("datamodel_map.txt", mapTxt)
+note("map: %d nodes, %d scripts, %d remotes, %s", nodeCount, #scriptsFound, #remotes, truncated and "truncated" or "full")
+progress("map", string.format("done %d nodes %s", nodeCount, truncated and "(truncated)" or ""))
+yield(0)
 
 -- 3) scripts
-local idxTxt, nscripts = dump_scripts(2000)
+local idxTxt, nscripts = "", 0
+if cfg.mode ~= "map" then
+	progress("scripts", "start")
+	idxTxt, nscripts = dumpScripts(scriptsFound, cfg.maxScripts, cfg.scriptsSeconds, "scripts_dump")
+	note("scripts: %d dumped / %d found", nscripts, #scriptsFound)
+	progress("scripts", string.format("done %d/%d", nscripts, #scriptsFound))
+end
 
 -- 4) remote hooks (stay installed after this script returns)
-if mode == "all" then
+local remoteHookNote = "skipped"
+if cfg.mode ~= "map" then
 	logInit()
-	remoteHookNote = installRemoteHooks()
+	startFlushLoop()
+	remoteHookNote = installRemoteHooks(remotes)
 end
 
 note("remote hooks: %s", remoteHookNote)
@@ -404,13 +498,27 @@ note("live log: %s (appendfile=%s)", LOG_FILE, tostring(appendfile ~= nil and "y
 
 local manifest = table.concat({
 	"seed-dump manifest",
-	"executor: " .. tostring((select(1, pcall(function() return identifyexecutor() end)))),
+	"executor: " .. tostring((function() local ok, id = pcall(function() return identifyexecutor() end) return ok and id or "?" end)()),
 	"took: " .. now(),
 	table.concat(summary, "\n"),
 }, "\n")
-pcall(function() writefile("dump_manifest.txt", manifest) end)
+writeOut("dump_manifest.txt", manifest)
+progress("done", manifest:gsub("\n", " | "))
 
-print("== DONE ==")
+-- helper API for the session: rescan area / flush log manually
+pcall(function()
+	getgenv().SeedDump = {
+		flush = flushRemoteLog,
+		scan = function(maxNodes, seconds)
+			local lines2, scripts2, remotes2, trunc2 = buildTree(maxNodes or 6000, seconds or 30)
+			writeOut("datamodel_map_2.txt", table.concat(lines2, "\n"))
+			note("rescan: %d nodes %s", #lines2, trunc2 and "truncated" or "full")
+			return #lines2
+		end,
+	}
+end)
+
+print("== DONE in " .. now() .. " ==")
 print(manifest)
 return {
 	exec = execTxt,
