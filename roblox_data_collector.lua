@@ -1,0 +1,1561 @@
+--[[
+    Roblox Game Data Collector (Executor Inspector)
+    Target: Luau / Roblox Client Executors (Mobile & PC)
+    Output: <ExecutorWorkspace>/AI_GameDump/<PlaceId>_<GameName>/
+      - 00_env_and_game.json        (Place, Executor, UNC capabilities)
+      - 01_services_tree.txt        (Bounded tree of ReplicatedStorage, Workspace, PlayerGui, Scripts, Tags)
+      - 02_remotes_log.jsonl        (C->S & S->C Remote traffic + [MARK] bookmarks)
+      - 02_remotes_summary.json     (Deduplicated remote signatures, hit counts, callers)
+      - 03_player_and_entities.json (Character rig, Humanoid, Tools, Stats, grouped NPC/Interactive templates)
+      - 04_interactions_log.jsonl   (Prompts, Tool equip, Gui open, Character/Stat changes)
+      - 05_scripts_and_ac.json      (Scripts list, getconnections AC audit, getgc config/keyword scan)
+      - 99_AI_BRIEF.md              (Single condensed report to send back for feature development)
+      - decompiled/                 (Optional script dumps via "Dump Scripts" button)
+]]
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+
+-- Clean up previous instance if re-executed
+if type(env.__AI_PROBE_CLEANUP) == "function" then
+    pcall(env.__AI_PROBE_CLEANUP)
+end
+
+-- Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
+local StarterGui = game:GetService("StarterGui")
+local StarterPlayer = game:GetService("StarterPlayer")
+local Lighting = game:GetService("Lighting")
+local Teams = game:GetService("Teams")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local LogService = game:GetService("LogService")
+local ScriptContext = game:GetService("ScriptContext")
+local CoreGui = game:GetService("CoreGui")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    Players.PlayerAdded:Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+-- Executor capability resolution (checks getgenv, _G, and global environment)
+local function ex(name)
+    local v = nil
+    pcall(function() v = getgenv()[name] end)
+    if v == nil then pcall(function() v = rawget(_G, name) end) end
+    if v == nil then
+        local ok, gv = pcall(function() return loadstring("return " .. name)() end)
+        if ok then v = gv end
+    end
+    return typeof(v) == "function" and v or nil
+end
+
+local fn_getgenv = ex("getgenv") or function() return _G end
+local fn_gethui = ex("gethui")
+local fn_getrawmetatable = ex("getrawmetatable")
+local fn_isreadonly = ex("isreadonly")
+local fn_setreadonly = ex("setreadonly")
+local fn_hookmetamethod = ex("hookmetamethod")
+local fn_hookfunction = ex("hookfunction")
+local fn_newcclosure = ex("newcclosure") or function(f) return f end
+local fn_getnamecallmethod = ex("getnamecallmethod")
+local fn_checkcaller = ex("checkcaller") or function() return false end
+local fn_getgc = ex("getgc")
+local fn_getconnections = ex("getconnections")
+local fn_getinfo = ex("getinfo") or (debug and debug.getinfo) or nil
+local fn_getconstants = ex("getconstants") or (debug and debug.getconstants) or nil
+local fn_getupvalues = ex("getupvalues") or (debug and debug.getupvalues) or nil
+local fn_decompile = ex("decompile")
+local fn_writefile = ex("writefile")
+local fn_appendfile = ex("appendfile")
+local fn_readfile = ex("readfile")
+local fn_isfile = ex("isfile")
+local fn_isfolder = ex("isfolder")
+local fn_makefolder = ex("makefolder")
+local fn_setclipboard = ex("setclipboard") or ex("toclipboard")
+local fn_identifyexecutor = ex("identifyexecutor") or ex("getexecutorname")
+
+-- State
+local State = {
+    unloaded = false,
+    spyEnabled = true,
+    logIncoming = true,
+    autoThrottle = true,
+    connections = {},
+    remoteHooksActive = false,
+    hookStatus = "none",
+    unhookNamecall = nil,
+    oldFireServer = nil,
+    oldInvokeServer = nil,
+    oldUnreliableFireServer = nil,
+    remoteQueue = {},
+    interactionQueue = {},
+    remoteSummary = {},      -- [key] = { dir, path, class, method, count, callers, lastArgs, firstSeen, lastSeen }
+    remoteRate = {},         -- [path] = { sec = int, count = int, dropped = int }
+    ignoredRemotes = {},     -- [path] = true
+    lastRemotePath = nil,
+    stats = {
+        remotesLogged = 0,
+        interactionsLogged = 0,
+        entitiesFound = 0,
+        scriptsFound = 0,
+        gcHits = 0,
+    },
+    startTime = os.clock(),
+    dumpDir = nil,
+    lastBriefText = "",
+}
+
+local DEFAULT_NOISY_PATTERNS = {
+    "ping", "heartbeat", "keepalive", "latency", "mouse", "camera", "lookvector", "replicatesignal"
+}
+
+-- Helpers
+local function safeCall(fn, ...)
+    local ok, res = pcall(fn, ...)
+    if ok then return res end
+    return nil
+end
+
+local function sanitizeFileName(str)
+    str = tostring(str or "Unknown")
+    str = str:gsub("[^%w%-%_ ]", ""):gsub("%s+", "_")
+    if #str == 0 then str = "Unknown" end
+    if #str > 48 then str = str:sub(1, 48) end
+    return str
+end
+
+local function safeFullName(inst)
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    local ok, parts = pcall(function()
+        local chain = {}
+        local cur = inst
+        local guard = 0
+        while cur and cur ~= game and guard < 32 do
+            guard += 1
+            table.insert(chain, 1, cur.Name)
+            cur = cur.Parent
+        end
+        return table.concat(chain, ".")
+    end)
+    return (ok and parts and #parts > 0) and parts or ("<Instance:" .. tostring(safeCall(function() return inst.ClassName end) or "?") .. ">")
+end
+
+local function formatClock()
+    return string.format("%.3f", os.clock() - State.startTime)
+end
+
+local function trackConn(conn)
+    if conn then
+        table.insert(State.connections, conn)
+    end
+    return conn
+end
+
+-- Sanitize arbitrary Luau/Roblox values for safe JSONEncode (no cycles, mixed keys, NaN/Inf, or raw Instances)
+local function sanitizeValue(val, depth, seen)
+    depth = depth or 0
+    seen = seen or {}
+    local t = typeof(val)
+
+    if t == "nil" or t == "boolean" then
+        return val
+    elseif t == "number" then
+        if val ~= val or val == math.huge or val == -math.huge then
+            return "<Number:" .. tostring(val) .. ">"
+        end
+        return math.floor(val * 10000 + 0.5) / 10000
+    elseif t == "string" then
+        if #val > 256 then
+            return string.sub(val, 1, 256) .. "...(len=" .. #val .. ")"
+        end
+        return val
+    elseif t == "Instance" then
+        return {
+            __type = "Instance",
+            class = safeCall(function() return val.ClassName end) or "Instance",
+            path = safeFullName(val),
+        }
+    elseif t == "Vector3" then
+        return { __type = "Vector3", x = math.round(val.X * 1000) / 1000, y = math.round(val.Y * 1000) / 1000, z = math.round(val.Z * 1000) / 1000 }
+    elseif t == "Vector2" then
+        return { __type = "Vector2", x = math.round(val.X * 1000) / 1000, y = math.round(val.Y * 1000) / 1000 }
+    elseif t == "CFrame" then
+        local p = val.Position
+        return {
+            __type = "CFrame",
+            pos = { math.round(p.X * 100) / 100, math.round(p.Y * 100) / 100, math.round(p.Z * 100) / 100 },
+            look = { math.round(val.LookVector.X * 1000) / 1000, math.round(val.LookVector.Y * 1000) / 1000, math.round(val.LookVector.Z * 1000) / 1000 },
+        }
+    elseif t == "Color3" then
+        return { __type = "Color3", r = math.round(val.R * 255), g = math.round(val.G * 255), b = math.round(val.B * 255) }
+    elseif t == "UDim2" then
+        return { __type = "UDim2", tostring(val) }
+    elseif t == "EnumItem" then
+        return tostring(val)
+    elseif t == "buffer" then
+        local len = buffer and buffer.len and buffer.len(val) or 0
+        local hexPreview = ""
+        if buffer and buffer.readu8 and len > 0 then
+            local parts = {}
+            for i = 0, math.min(len - 1, 23) do
+                table.insert(parts, string.format("%02X", buffer.readu8(val, i)))
+            end
+            hexPreview = table.concat(parts, " ") .. (len > 24 and " ..." or "")
+        end
+        return { __type = "buffer", len = len, hex = hexPreview }
+    elseif t == "function" then
+        local infoStr = "function"
+        if fn_getinfo then
+            local ok, info = pcall(fn_getinfo, val)
+            if ok and type(info) == "table" then
+                infoStr = string.format("fn(%s:%s)", tostring(info.name or "?"), tostring(info.short_src or "?"))
+            end
+        end
+        return infoStr
+    elseif t == "table" then
+        if seen[val] then return "<Cycle>" end
+        if depth >= 4 then return "<MaxDepth>" end
+        seen[val] = true
+
+        local out = {}
+        local count = 0
+        for k, v in pairs(val) do
+            count += 1
+            if count > 25 then
+                out["__truncated"] = "more_keys"
+                break
+            end
+            local keyStr = tostring(k)
+            if typeof(k) == "Instance" then
+                keyStr = safeFullName(k)
+            end
+            out[keyStr] = sanitizeValue(v, depth + 1, seen)
+        end
+        seen[val] = nil
+        return out
+    else
+        return "<" .. t .. ":" .. tostring(val) .. ">"
+    end
+end
+
+local function jsonEncodeSafe(tbl)
+    local ok, res = pcall(function()
+        return HttpService:JSONEncode(tbl)
+    end)
+    if ok then return res end
+    return HttpService:JSONEncode({ error = "json_encode_failed", raw = tostring(res) })
+end
+
+-- File I/O layer
+local FileSystemReady = (fn_writefile ~= nil)
+local FileFallbackBuffers = {}
+
+local function ensureDir(path)
+    if not FileSystemReady then return false end
+    if fn_isfolder and fn_makefolder then
+        local ok, exists = pcall(fn_isfolder, path)
+        if ok and not exists then
+            pcall(fn_makefolder, path)
+        end
+        return true
+    end
+    return true
+end
+
+local function writeDumpFile(relName, content)
+    if not State.dumpDir then return end
+    local fullPath = State.dumpDir .. "/" .. relName
+    FileFallbackBuffers[relName] = content
+    if FileSystemReady then
+        pcall(fn_writefile, fullPath, content)
+    end
+end
+
+local function appendDumpFile(relName, line)
+    if not State.dumpDir then return end
+    local fullPath = State.dumpDir .. "/" .. relName
+    if FileSystemReady then
+        if fn_appendfile then
+            local ok = pcall(fn_appendfile, fullPath, line)
+            if ok then return end
+        end
+        -- Fallback for executors with writefile but no appendfile
+        local prev = ""
+        if fn_isfile and fn_readfile then
+            local okExists, exists = pcall(fn_isfile, fullPath)
+            if okExists and exists then
+                local okRead, content = pcall(fn_readfile, fullPath)
+                if okRead and type(content) == "string" then prev = content end
+            end
+        end
+        pcall(fn_writefile, fullPath, prev .. line)
+    else
+        FileFallbackBuffers[relName] = (FileFallbackBuffers[relName] or "") .. line
+    end
+end
+
+-- Init output folder
+local placeName = safeCall(function()
+    return MarketplaceService:GetProductInfo(game.PlaceId).Name
+end) or "RobloxGame"
+
+local rootFolder = "AI_GameDump"
+ensureDir(rootFolder)
+State.dumpDir = string.format("%s/%d_%s", rootFolder, game.PlaceId, sanitizeFileName(placeName))
+ensureDir(State.dumpDir)
+ensureDir(State.dumpDir .. "/decompiled")
+
+-- 1. Environment & Executor Capabilities
+local function collectEnvReport()
+    local execName, execVer = "Unknown", ""
+    if fn_identifyexecutor then
+        local ok, a, b = pcall(fn_identifyexecutor)
+        if ok then
+            execName = tostring(a or "Unknown")
+            execVer = tostring(b or "")
+        end
+    end
+
+    local report = {
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        game = {
+            Name = placeName,
+            PlaceId = game.PlaceId,
+            GameId = game.GameId,
+            PlaceVersion = game.PlaceVersion,
+            JobId = game.JobId,
+        },
+        localPlayer = {
+            Name = LocalPlayer.Name,
+            DisplayName = LocalPlayer.DisplayName,
+            UserId = LocalPlayer.UserId,
+            AccountAge = LocalPlayer.AccountAge,
+            Team = LocalPlayer.Team and LocalPlayer.Team.Name or nil,
+        },
+        executor = {
+            name = execName,
+            version = execVer,
+            capabilities = {
+                hookmetamethod = fn_hookmetamethod ~= nil,
+                hookfunction = fn_hookfunction ~= nil,
+                getnamecallmethod = fn_getnamecallmethod ~= nil,
+                checkcaller = fn_checkcaller ~= nil,
+                newcclosure = type(newcclosure) == "function",
+                getgc = fn_getgc ~= nil,
+                getconnections = fn_getconnections ~= nil,
+                getconstants = fn_getconstants ~= nil,
+                getupvalues = fn_getupvalues ~= nil,
+                decompile = fn_decompile ~= nil,
+                writefile = fn_writefile ~= nil,
+                appendfile = fn_appendfile ~= nil,
+                setclipboard = fn_setclipboard ~= nil,
+                gethui = fn_gethui ~= nil,
+                Drawing = type(Drawing) == "table" or type(Drawing) == "userdata",
+                fireclickdetector = type(fireclickdetector) == "function",
+                fireproximityprompt = type(fireproximityprompt) == "function",
+                firetouchinterest = type(firetouchinterest) == "function",
+            },
+        },
+        dumpDir = State.dumpDir,
+    }
+    writeDumpFile("00_env_and_game.json", jsonEncodeSafe(report))
+    return report
+end
+
+-- 2. Bounded Services Tree + CollectionService Tags
+local function dumpInstanceTree(root, maxDepth, maxChildren)
+    local lines = {}
+    local function walk(inst, depth)
+        if depth > maxDepth then return end
+        local indent = string.rep("  ", depth)
+        local extra = ""
+
+        if inst:IsA("ValueBase") then
+            local v = safeCall(function() return inst.Value end)
+            extra = extra .. " [Val=" .. tostring(v) .. "]"
+        elseif inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("UnreliableRemoteEvent") then
+            extra = extra .. " [REMOTE]"
+        elseif inst:IsA("ProximityPrompt") then
+            extra = extra .. string.format(" [Prompt:%s/%s]", tostring(inst.ActionText), tostring(inst.ObjectText))
+        elseif inst:IsA("ClickDetector") then
+            extra = extra .. string.format(" [ClickDist=%.1f]", inst.MaxActivationDistance)
+        elseif inst:IsA("TextLabel") or inst:IsA("TextButton") then
+            local txt = safeCall(function() return inst.Text end)
+            if txt and #txt > 0 and #txt <= 40 then
+                extra = extra .. string.format(" [Text=%q]", txt)
+            end
+        end
+
+        local attrs = safeCall(function() return inst:GetAttributes() end)
+        if attrs and next(attrs) ~= nil then
+            local keys = {}
+            for k, v in pairs(attrs) do
+                table.insert(keys, string.format("%s=%s", tostring(k), tostring(v)))
+                if #keys >= 5 then break end
+            end
+            extra = extra .. " {Attr: " .. table.concat(keys, ", ") .. "}"
+        end
+
+        table.insert(lines, string.format("%s- %s (%s)%s", indent, inst.Name, inst.ClassName, extra))
+
+        if depth == maxDepth then return end
+        local ok, children = pcall(function() return inst:GetChildren() end)
+        if not ok then return end
+
+        local shown = 0
+        for _, child in ipairs(children) do
+            shown += 1
+            if shown > maxChildren then
+                table.insert(lines, string.format("%s  ... (+%d more children)", indent, #children - maxChildren))
+                break
+            end
+            walk(child, depth + 1)
+        end
+    end
+
+    walk(root, 0)
+    return table.concat(lines, "\n")
+end
+
+local function collectServicesTree()
+    local sections = {}
+    local targets = {
+        { name = "ReplicatedStorage", inst = ReplicatedStorage, depth = 4, max = 45 },
+        { name = "ReplicatedFirst", inst = ReplicatedFirst, depth = 3, max = 30 },
+        { name = "Workspace (Top 3 Levels)", inst = workspace, depth = 3, max = 40 },
+        { name = "LocalPlayer (leaderstats/data)", inst = LocalPlayer, depth = 3, max = 35 },
+        { name = "PlayerGui", inst = LocalPlayer:FindFirstChildOfClass("PlayerGui"), depth = 4, max = 35 },
+        { name = "PlayerScripts", inst = LocalPlayer:FindFirstChild("PlayerScripts"), depth = 3, max = 35 },
+        { name = "StarterPlayerScripts", inst = StarterPlayer:FindFirstChild("StarterPlayerScripts"), depth = 3, max = 35 },
+        { name = "StarterGui", inst = StarterGui, depth = 3, max = 30 },
+        { name = "Teams", inst = Teams, depth = 2, max = 30 },
+    }
+
+    for _, t in ipairs(targets) do
+        if t.inst then
+            table.insert(sections, "=== " .. t.name .. " ===")
+            table.insert(sections, dumpInstanceTree(t.inst, t.depth, t.max))
+            table.insert(sections, "")
+        end
+    end
+
+    -- CollectionService Tags
+    local tagsOk, tags = pcall(function() return CollectionService:GetAllTags() end)
+    if tagsOk and type(tags) == "table" then
+        table.insert(sections, "=== CollectionService Tags (" .. #tags .. ") ===")
+        for i, tag in ipairs(tags) do
+            if i > 80 then
+                table.insert(sections, "... (+more tags)")
+                break
+            end
+            local tagged = safeCall(function() return CollectionService:GetTagged(tag) end) or {}
+            local sample = tagged[1] and safeFullName(tagged[1]) or "none"
+            table.insert(sections, string.format("  [%s] count=%d sample=%s", tostring(tag), #tagged, sample))
+        end
+    end
+
+    local fullTree = table.concat(sections, "\n")
+    writeDumpFile("01_services_tree.txt", fullTree)
+    return fullTree
+end
+
+-- 3. Player, Character, Tools & Grouped Entities / Interactables
+local function collectPlayerAndEntities()
+    local char = LocalPlayer.Character
+    local charInfo = nil
+    if char then
+        local parts = {}
+        local humInfo = nil
+        local charScripts = {}
+        for _, desc in ipairs(char:GetChildren()) do
+            if desc:IsA("BasePart") then
+                table.insert(parts, {
+                    name = desc.Name,
+                    class = desc.ClassName,
+                    size = { math.round(desc.Size.X * 100) / 100, math.round(desc.Size.Y * 100) / 100, math.round(desc.Size.Z * 100) / 100 },
+                    canCollide = desc.CanCollide,
+                })
+            elseif desc:IsA("Humanoid") then
+                humInfo = {
+                    Name = desc.Name,
+                    RigType = tostring(desc.RigType),
+                    Health = desc.Health,
+                    MaxHealth = desc.MaxHealth,
+                    WalkSpeed = desc.WalkSpeed,
+                    JumpPower = desc.JumpPower,
+                    JumpHeight = desc.JumpHeight,
+                    UseJumpPower = desc.UseJumpPower,
+                    HipHeight = desc.HipHeight,
+                }
+            elseif desc:IsA("LocalScript") or desc:IsA("Script") then
+                table.insert(charScripts, desc.Name .. " (" .. desc.ClassName .. ")")
+            end
+        end
+        charInfo = {
+            path = safeFullName(char),
+            attributes = sanitizeValue(char:GetAttributes(), 0, {}),
+            humanoid = humInfo,
+            parts = parts,
+            scripts = charScripts,
+        }
+    end
+
+    -- Tools (Equipped + Backpack)
+    local tools = {}
+    local function inspectTool(tool, loc)
+        local sub = {}
+        for _, c in ipairs(tool:GetChildren()) do
+            table.insert(sub, c.Name .. "(" .. c.ClassName .. ")")
+        end
+        table.insert(tools, {
+            name = tool.Name,
+            location = loc,
+            attributes = sanitizeValue(tool:GetAttributes(), 0, {}),
+            children = sub,
+        })
+    end
+    if char then
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA("Tool") then inspectTool(c, "Character") end
+        end
+    end
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, c in ipairs(backpack:GetChildren()) do
+            if c:IsA("Tool") then inspectTool(c, "Backpack") end
+        end
+    end
+
+    -- Player stats / leaderstats / folders
+    local playerValues = {}
+    for _, c in ipairs(LocalPlayer:GetChildren()) do
+        if c:IsA("Folder") or c:IsA("Configuration") or c.Name == "leaderstats" then
+            local entries = {}
+            for _, v in ipairs(c:GetChildren()) do
+                if v:IsA("ValueBase") then
+                    entries[v.Name] = sanitizeValue(v.Value, 0, {})
+                end
+            end
+            playerValues[c.Name] = entries
+        end
+    end
+
+    -- Camera
+    local cam = workspace.CurrentCamera
+    local camInfo = cam and {
+        CameraType = tostring(cam.CameraType),
+        FieldOfView = cam.FieldOfView,
+        Subject = cam.CameraSubject and safeFullName(cam.CameraSubject) or nil,
+    } or nil
+
+    -- Scan Workspace for NPCs/Mobs (Humanoid models), Prompts, ClickDetectors, TouchTransmitters
+    local entityTemplates = {} -- grouped by parentFolder + modelNamePrefix/structure
+    local prompts = {}
+    local clickDetectors = {}
+    local touchables = {}
+    local seenModels = {}
+    local playerChars = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then playerChars[p.Character] = true end
+    end
+
+    local totalDesc = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        totalDesc += 1
+        if totalDesc % 2000 == 0 then task.wait() end
+
+        if inst:IsA("Humanoid") then
+            local model = inst.Parent
+            if model and model:IsA("Model") and not seenModels[model] and not playerChars[model] then
+                seenModels[model] = true
+                local parentPath = model.Parent and safeFullName(model.Parent) or "Workspace"
+                local key = parentPath .. " :: " .. model.Name:gsub("%d+$", "#")
+                if not entityTemplates[key] then
+                    local childParts = {}
+                    for _, cp in ipairs(model:GetChildren()) do
+                        if cp:IsA("BasePart") or cp:IsA("Humanoid") or cp:IsA("Folder") then
+                            table.insert(childParts, cp.Name .. "(" .. cp.ClassName .. ")")
+                        end
+                    end
+                    entityTemplates[key] = {
+                        samplePath = safeFullName(model),
+                        parentFolder = parentPath,
+                        count = 0,
+                        health = inst.Health,
+                        maxHealth = inst.MaxHealth,
+                        attributes = sanitizeValue(model:GetAttributes(), 0, {}),
+                        tags = CollectionService:GetTags(model),
+                        parts = childParts,
+                    }
+                end
+                entityTemplates[key].count += 1
+            end
+        elseif inst:IsA("ProximityPrompt") and #prompts < 60 then
+            table.insert(prompts, {
+                path = safeFullName(inst),
+                action = inst.ActionText,
+                object = inst.ObjectText,
+                hold = inst.HoldDuration,
+                maxDist = inst.MaxActivationDistance,
+            })
+        elseif inst:IsA("ClickDetector") and #clickDetectors < 60 then
+            table.insert(clickDetectors, {
+                path = safeFullName(inst),
+                maxDist = inst.MaxActivationDistance,
+            })
+        elseif inst:IsA("TouchTransmitter") and #touchables < 60 then
+            local p = inst.Parent
+            if p and not (char and p:IsDescendantOf(char)) then
+                table.insert(touchables, safeFullName(p))
+            end
+        end
+    end
+
+    local entityCount = 0
+    for _, v in pairs(entityTemplates) do entityCount += v.count end
+    State.stats.entitiesFound = entityCount
+
+    local data = {
+        camera = camInfo,
+        playerAttributes = sanitizeValue(LocalPlayer:GetAttributes(), 0, {}),
+        playerValues = playerValues,
+        character = charInfo,
+        tools = tools,
+        npcOrMobTemplates = entityTemplates,
+        proximityPrompts = prompts,
+        clickDetectors = clickDetectors,
+        touchInterestsSample = touchables,
+    }
+    writeDumpFile("03_player_and_entities.json", jsonEncodeSafe(data))
+    return data
+end
+
+-- 4. Scripts & Anti-Cheat / GC Scanner
+local function collectScriptsAndAC(deepGc)
+    local scripts = {
+        PlayerScripts = {},
+        PlayerGui = {},
+        ReplicatedFirst = {},
+        ReplicatedStorage = {},
+    }
+    local function gatherScripts(root, bucket)
+        if not root then return end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("LocalScript") or d:IsA("ModuleScript") then
+                table.insert(bucket, {
+                    class = d.ClassName,
+                    path = safeFullName(d),
+                })
+            end
+        end
+    end
+    gatherScripts(LocalPlayer:FindFirstChild("PlayerScripts"), scripts.PlayerScripts)
+    gatherScripts(LocalPlayer:FindFirstChildOfClass("PlayerGui"), scripts.PlayerGui)
+    gatherScripts(ReplicatedFirst, scripts.ReplicatedFirst)
+    gatherScripts(ReplicatedStorage, scripts.ReplicatedStorage)
+
+    State.stats.scriptsFound = #scripts.PlayerScripts + #scripts.PlayerGui + #scripts.ReplicatedFirst + #scripts.ReplicatedStorage
+
+    -- Anti-cheat connection audit via getconnections
+    local acConnections = {}
+    if fn_getconnections then
+        local function auditSignal(label, signal)
+            if not signal then return end
+            local ok, conns = pcall(fn_getconnections, signal)
+            if not ok or type(conns) ~= "table" then return end
+            local infoList = {}
+            for i, conn in ipairs(conns) do
+                if i > 15 then break end
+                local src = "?"
+                if conn.Function and fn_getinfo then
+                    local okI, info = pcall(fn_getinfo, conn.Function)
+                    if okI and info then
+                        src = string.format("%s:%s", tostring(info.short_src or "?"), tostring(info.name or "?"))
+                    end
+                end
+                table.insert(infoList, {
+                    enabled = conn.Enabled,
+                    foreign = conn.ForeignState,
+                    src = src,
+                })
+            end
+            acConnections[label] = { count = #conns, sample = infoList }
+        end
+
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then
+            auditSignal("Humanoid.WalkSpeed", hum:GetPropertyChangedSignal("WalkSpeed"))
+            auditSignal("Humanoid.JumpPower", hum:GetPropertyChangedSignal("JumpPower"))
+            auditSignal("Humanoid.JumpHeight", hum:GetPropertyChangedSignal("JumpHeight"))
+            auditSignal("Humanoid.HipHeight", hum:GetPropertyChangedSignal("HipHeight"))
+            auditSignal("Humanoid.StateChanged", hum.StateChanged)
+        end
+        auditSignal("LocalPlayer.Idled", LocalPlayer.Idled)
+        auditSignal("ScriptContext.Error", ScriptContext.Error)
+        auditSignal("LogService.MessageOut", LogService.MessageOut)
+        auditSignal("RunService.Heartbeat", RunService.Heartbeat)
+        auditSignal("RunService.RenderStepped", RunService.RenderStepped)
+    end
+
+    -- Optional batched getgc scan for configs, weapons, stats, and AC keywords
+    local gcFindings = { interestingTables = {}, keywordFunctions = {} }
+    if deepGc and fn_getgc then
+        local ok, objects = pcall(fn_getgc, true)
+        if ok and type(objects) == "table" then
+            local configKeys = {
+                "Damage", "Cooldown", "Range", "Speed", "WalkSpeed", "MaxHealth",
+                "Price", "Cost", "Ammo", "FireRate", "Hitbox", "Spread", "Recoil"
+            }
+            local acKeywords = {
+                "anticheat", "cheat", "kick", "ban", "exploit", "speedhack",
+                "fly", "noclip", "teleport", "tamper", "detected", "flag"
+            }
+            for i, obj in ipairs(objects) do
+                if i % 1500 == 0 then task.wait() end
+                local ot = type(obj)
+                if ot == "table" and #gcFindings.interestingTables < 50 then
+                    local matched = 0
+                    for _, k in ipairs(configKeys) do
+                        if rawget(obj, k) ~= nil or rawget(obj, k:lower()) ~= nil then
+                            matched += 1
+                        end
+                    end
+                    if matched >= 2 then
+                        table.insert(gcFindings.interestingTables, sanitizeValue(obj, 0, {}))
+                    end
+                elseif ot == "function" and fn_getconstants and #gcFindings.keywordFunctions < 40 then
+                    local okC, consts = pcall(fn_getconstants, obj)
+                    if okC and type(consts) == "table" then
+                        local hits = {}
+                        for _, c in pairs(consts) do
+                            if type(c) == "string" and #c < 40 then
+                                local low = c:lower()
+                                for _, kw in ipairs(acKeywords) do
+                                    if low:find(kw, 1, true) then
+                                        table.insert(hits, c)
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if #hits > 0 then
+                            local src = "?"
+                            if fn_getinfo then
+                                local okI, info = pcall(fn_getinfo, obj)
+                                if okI and info then
+                                    src = tostring(info.short_src or "?") .. ":" .. tostring(info.name or "?")
+                                end
+                            end
+                            table.insert(gcFindings.keywordFunctions, { src = src, constants = hits })
+                        end
+                    end
+                end
+            end
+        end
+        State.stats.gcHits = #gcFindings.interestingTables + #gcFindings.keywordFunctions
+    end
+
+    local result = {
+        scripts = scripts,
+        antiCheatAudit = acConnections,
+        gcScan = gcFindings,
+    }
+    writeDumpFile("05_scripts_and_ac.json", jsonEncodeSafe(result))
+    return result
+end
+
+-- 5. Remote Spy + Caller Identification + Rate Limiting
+local function isNoisyName(name)
+    local low = string.lower(tostring(name or ""))
+    for _, pat in ipairs(DEFAULT_NOISY_PATTERNS) do
+        if string.find(low, pat, 1, true) then return true end
+    end
+    return false
+end
+
+local function getCallerHint()
+    if not fn_getinfo then return "unknown" end
+    for level = 3, 7 do
+        local ok, info = pcall(fn_getinfo, level)
+        if not ok or not info then break end
+        local src = tostring(info.short_src or "")
+        if #src > 0 and not string.find(src, "AI_Probe", 1, true) then
+            return string.format("%s:%s", src, tostring(info.name or "?"))
+        end
+    end
+    return "unknown"
+end
+
+local function enqueueRemoteEvent(dir, remoteInst, method, caller, rawArgs, argCount)
+    if State.unloaded or not State.spyEnabled then return end
+    local path = safeFullName(remoteInst)
+    if State.ignoredRemotes[path] then return end
+
+    -- Per-second rate throttle so heartbeat/mouse remotes don't freeze file I/O
+    local curSec = math.floor(os.clock())
+    local rate = State.remoteRate[path]
+    if not rate or rate.sec ~= curSec then
+        rate = { sec = curSec, count = 0, dropped = 0 }
+        State.remoteRate[path] = rate
+    end
+    rate.count += 1
+    if State.autoThrottle and rate.count > (isNoisyName(remoteInst.Name) and 2 or 12) then
+        rate.dropped += 1
+        return
+    end
+
+    State.lastRemotePath = path
+
+    local cleanArgs = {}
+    for i = 1, math.min(argCount or #rawArgs, 12) do
+        cleanArgs[i] = sanitizeValue(rawArgs[i], 0, {})
+    end
+
+    local record = {
+        t = formatClock(),
+        dir = dir,
+        class = remoteInst.ClassName,
+        method = method,
+        remote = path,
+        caller = caller,
+        args = cleanArgs,
+    }
+
+    table.insert(State.remoteQueue, record)
+    State.stats.remotesLogged += 1
+
+    local key = dir .. "|" .. path .. "|" .. method
+    local sum = State.remoteSummary[key]
+    if not sum then
+        sum = {
+            dir = dir,
+            remote = path,
+            class = remoteInst.ClassName,
+            method = method,
+            count = 0,
+            callers = {},
+            sampleArgs = cleanArgs,
+            firstSeen = record.t,
+            lastSeen = record.t,
+        }
+        State.remoteSummary[key] = sum
+    end
+    sum.count += 1
+    sum.lastSeen = record.t
+    if caller and caller ~= "unknown" and #sum.callers < 5 then
+        local exists = false
+        for _, c in ipairs(sum.callers) do
+            if c == caller then exists = true break end
+        end
+        if not exists then table.insert(sum.callers, caller) end
+    end
+end
+
+local hookedIncoming = setmetatable({}, { __mode = "k" })
+
+local function hookIncomingRemote(remote)
+    if not State.logIncoming or hookedIncoming[remote] then return end
+    local cls = safeCall(function() return remote.ClassName end)
+    if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+        hookedIncoming[remote] = true
+        trackConn(remote.OnClientEvent:Connect(function(...)
+            if not State.spyEnabled or State.unloaded then return end
+            local packed = table.pack(...)
+            pcall(enqueueRemoteEvent, "S->C", remote, "OnClientEvent", "Server", packed, packed.n)
+        end))
+    end
+end
+
+local function installRemoteHooks()
+    -- Hook existing and future incoming RemoteEvents across ReplicatedStorage, Workspace, and LocalPlayer
+    local containers = { ReplicatedStorage, workspace, LocalPlayer }
+    for _, root in ipairs(containers) do
+        for _, inst in ipairs(root:GetDescendants()) do
+            hookIncomingRemote(inst)
+        end
+        trackConn(root.DescendantAdded:Connect(hookIncomingRemote))
+    end
+
+    -- Safe __namecall hook (Arceus X / Delta / Solara compatible):
+    -- Prefer getrawmetatable(game).__namecall directly; verify old is a real function & passthrough works.
+    local function installSafeNamecall()
+        if not fn_getnamecallmethod then
+            State.hookStatus = "no_getnamecallmethod"
+            return false
+        end
+
+        local original, mt = nil, nil
+        if fn_getrawmetatable then
+            local ok, m = pcall(fn_getrawmetatable, game)
+            if ok and type(m) == "table" then
+                local okn, nc = pcall(function() return m.__namecall end)
+                if okn and typeof(nc) == "function" then
+                    mt, original = m, nc
+                end
+            end
+        end
+
+        if not original and fn_hookmetamethod then
+            local okh, old = pcall(fn_hookmetamethod, game, "__namecall", function() end)
+            if not okh or typeof(old) ~= "function" then
+                if old ~= nil then pcall(fn_hookmetamethod, game, "__namecall", old) end
+                State.hookStatus = "hookmetamethod_old_" .. typeof(old)
+                return false
+            end
+            pcall(fn_hookmetamethod, game, "__namecall", old)
+            if fn_getrawmetatable then
+                local ok2, m = pcall(fn_getrawmetatable, game)
+                if ok2 and type(m) == "table" then mt = m end
+            end
+            if not mt then
+                State.hookStatus = "mt_not_writable"
+                return false
+            end
+            original = old
+        end
+
+        if not mt or typeof(original) ~= "function" then
+            State.hookStatus = "no_rawmt"
+            return false
+        end
+
+        if fn_isreadonly and fn_setreadonly then
+            pcall(function()
+                if fn_isreadonly(mt) then fn_setreadonly(mt, false) end
+            end)
+        end
+
+        local busy = false
+        local hooked = fn_newcclosure(function(self, ...)
+            if busy then return original(self, ...) end
+            local method = fn_getnamecallmethod()
+            if State.spyEnabled and not State.unloaded and not fn_checkcaller() then
+                if method == "FireServer" or method == "InvokeServer" then
+                    if typeof(self) == "Instance" then
+                        local cls = self.ClassName
+                        if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
+                            busy = true
+                            local packed = table.pack(...)
+                            local caller = getCallerHint()
+                            pcall(enqueueRemoteEvent, "C->S", self, method, caller, packed, packed.n)
+                            busy = false
+                        end
+                    end
+                end
+            end
+            return original(self, ...)
+        end)
+
+        local okw, werr = pcall(function() mt.__namecall = hooked end)
+        if not okw then
+            State.hookStatus = "write_failed"
+            return false
+        end
+
+        local okv, v = pcall(function() return game:GetService("Players") ~= nil end)
+        if not okv or not v then
+            pcall(function() mt.__namecall = original end)
+            State.hookStatus = "verify_failed"
+            return false
+        end
+
+        State.hookStatus = "rawmt_ok"
+        State.unhookNamecall = function()
+            pcall(function() mt.__namecall = original end)
+            if fn_setreadonly then pcall(function() fn_setreadonly(mt, true) end) end
+        end
+        return true
+    end
+
+    if installSafeNamecall() then
+        State.remoteHooksActive = true
+    elseif fn_hookfunction then
+        -- Fallback when rawmetatable/__namecall cannot be safely hooked
+        local re = Instance.new("RemoteEvent")
+        local ok1, oldFire = pcall(fn_hookfunction, re.FireServer, fn_newcclosure(function(self, ...)
+            if State.spyEnabled and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+                local packed = table.pack(...)
+                pcall(enqueueRemoteEvent, "C->S", self, "FireServer", getCallerHint(), packed, packed.n)
+            end
+            return State.oldFireServer(self, ...)
+        end))
+        if ok1 and typeof(oldFire) == "function" then
+            State.oldFireServer = oldFire
+            State.remoteHooksActive = true
+            State.hookStatus = "hookfn_ok"
+        end
+        re:Destroy()
+
+        local rf = Instance.new("RemoteFunction")
+        local ok2, oldInv = pcall(fn_hookfunction, rf.InvokeServer, fn_newcclosure(function(self, ...)
+            if State.spyEnabled and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+                local packed = table.pack(...)
+                pcall(enqueueRemoteEvent, "C->S", self, "InvokeServer", getCallerHint(), packed, packed.n)
+            end
+            return State.oldInvokeServer(self, ...)
+        end))
+        if ok2 and typeof(oldInv) == "function" then
+            State.oldInvokeServer = oldInv
+            State.remoteHooksActive = true
+        end
+        rf:Destroy()
+    end
+end
+
+-- 6. Gameplay Interaction Logger (Prompts, Tools, Character States, UI opens)
+local function logInteraction(kind, detail)
+    if State.unloaded then return end
+    table.insert(State.interactionQueue, {
+        t = formatClock(),
+        kind = kind,
+        detail = sanitizeValue(detail, 0, {}),
+    })
+    State.stats.interactionsLogged += 1
+end
+
+local function installInteractionWatchers()
+    trackConn(ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+        if player == LocalPlayer then
+            logInteraction("PromptTriggered", { path = safeFullName(prompt), action = prompt.ActionText, object = prompt.ObjectText })
+        end
+    end))
+
+    local function bindCharacter(char)
+        if not char then return end
+        trackConn(char.ChildAdded:Connect(function(child)
+            if child:IsA("Tool") then
+                logInteraction("ToolEquipped", { name = child.Name, attrs = child:GetAttributes() })
+            elseif not child:IsA("BasePart") and not child:IsA("Accessory") and not child:IsA("CharacterAppearance") then
+                logInteraction("CharacterChildAdded", { name = child.Name, class = child.ClassName })
+            end
+        end))
+        trackConn(char.AttributeChanged:Connect(function(attr)
+            logInteraction("CharacterAttrChanged", { attr = attr, value = char:GetAttribute(attr) })
+        end))
+    end
+
+    if LocalPlayer.Character then bindCharacter(LocalPlayer.Character) end
+    trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
+        logInteraction("CharacterAdded", { path = safeFullName(char) })
+        task.wait(0.5)
+        bindCharacter(char)
+    end))
+
+    local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pgui then
+        trackConn(pgui.ChildAdded:Connect(function(child)
+            if child:IsA("ScreenGui") then
+                logInteraction("GuiAdded", { name = child.Name, enabled = child.Enabled })
+            end
+        end))
+    end
+
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        for _, v in ipairs(ls:GetChildren()) do
+            if v:IsA("ValueBase") then
+                trackConn(v.Changed:Connect(function(newVal)
+                    logInteraction("StatChanged", { stat = v.Name, value = newVal })
+                end))
+            end
+        end
+    end
+end
+
+-- 7. Marker & Master Brief Export
+local function addBookmark(tagName)
+    local t = formatClock()
+    local markRemote = { t = t, dir = "MARK", remote = tagName, method = "BOOKMARK", args = {} }
+    table.insert(State.remoteQueue, markRemote)
+    logInteraction("BOOKMARK", { tag = tagName })
+end
+
+local function generateAIBrief(envReport, entityData, acData)
+    local lines = {}
+    table.insert(lines, "# Roblox Game Data Brief (AI Probe)")
+    table.insert(lines, string.format("- **Game**: `%s` | PlaceId: `%d` | GameId: `%d` | Version: `%d`",
+        placeName, game.PlaceId, game.GameId, game.PlaceVersion))
+    table.insert(lines, string.format("- **Executor**: `%s %s` | HookActive: `%s` | OutputDir: `%s`",
+        envReport.executor.name, envReport.executor.version, tostring(State.remoteHooksActive), State.dumpDir))
+    table.insert(lines, "")
+
+    -- Capabilities summary
+    local caps = {}
+    for k, v in pairs(envReport.executor.capabilities) do
+        if v then table.insert(caps, k) end
+    end
+    table.sort(caps)
+    table.insert(lines, "## Executor Supported APIs")
+    table.insert(lines, "`" .. table.concat(caps, "`, `") .. "`")
+    table.insert(lines, "")
+
+    -- Character & Tools
+    table.insert(lines, "## LocalPlayer & Character")
+    if entityData.character and entityData.character.humanoid then
+        local h = entityData.character.humanoid
+        table.insert(lines, string.format("- Rig: `%s` | WalkSpeed: `%.1f` | JumpPower: `%.1f` | Health: `%.1f/%.1f`",
+            h.RigType, h.WalkSpeed, h.JumpPower, h.Health, h.MaxHealth))
+    end
+    if #entityData.tools > 0 then
+        local tNames = {}
+        for _, t in ipairs(entityData.tools) do table.insert(tNames, t.name .. "(" .. t.location .. ")") end
+        table.insert(lines, "- Tools: `" .. table.concat(tNames, "`, `") .. "`")
+    end
+    if next(entityData.playerValues) ~= nil then
+        table.insert(lines, "- Player Values: `" .. jsonEncodeSafe(entityData.playerValues) .. "`")
+    end
+    table.insert(lines, "")
+
+    -- Grouped Entities
+    table.insert(lines, "## Discovered NPCs / Mobs / Interactables")
+    local shownEnt = 0
+    for key, info in pairs(entityData.npcOrMobTemplates) do
+        shownEnt += 1
+        if shownEnt > 25 then break end
+        table.insert(lines, string.format("- `%s` (x%d) | HP: `%.0f/%.0f` | Sample: `%s`",
+            key, info.count, info.health, info.maxHealth, info.samplePath))
+    end
+    table.insert(lines, string.format("- Prompts: `%d` | ClickDetectors: `%d` | Touchables(sample): `%d`",
+        #entityData.proximityPrompts, #entityData.clickDetectors, #entityData.touchInterestsSample))
+    table.insert(lines, "")
+
+    -- Top Remotes Summary
+    table.insert(lines, "## Captured Remotes Summary")
+    local sortedRemotes = {}
+    for _, v in pairs(State.remoteSummary) do
+        table.insert(sortedRemotes, v)
+    end
+    table.sort(sortedRemotes, function(a, b) return a.count > b.count end)
+    for i, r in ipairs(sortedRemotes) do
+        if i > 45 then
+            table.insert(lines, string.format("- ... (+%d more remotes in `02_remotes_summary.json`)", #sortedRemotes - 45))
+            break
+        end
+        table.insert(lines, string.format("- **[%s]** `%s:%s` (x%d) | Callers: `%s` | SampleArgs: `%s`",
+            r.dir, r.remote, r.method, r.count,
+            table.concat(r.callers, ", "),
+            jsonEncodeSafe(r.sampleArgs)))
+    end
+    table.insert(lines, "")
+
+    -- Anti-Cheat audit
+    table.insert(lines, "## Scripts & Anti-Cheat Signals")
+    table.insert(lines, string.format("- Scripts: PlayerScripts=`%d`, PlayerGui=`%d`, ReplicatedFirst=`%d`, ReplicatedStorage=`%d`",
+        #acData.scripts.PlayerScripts, #acData.scripts.PlayerGui, #acData.scripts.ReplicatedFirst, #acData.scripts.ReplicatedStorage))
+    for sig, info in pairs(acData.antiCheatAudit) do
+        table.insert(lines, string.format("- Signal `%s`: `%d` connections | `%s`",
+            sig, info.count, jsonEncodeSafe(info.sample)))
+    end
+    if #acData.gcScan.interestingTables > 0 or #acData.gcScan.keywordFunctions > 0 then
+        table.insert(lines, string.format("- GC Scan: `%d` config tables, `%d` AC-keyword functions (see `05_scripts_and_ac.json`)",
+            #acData.gcScan.interestingTables, #acData.gcScan.keywordFunctions))
+    end
+
+    local brief = table.concat(lines, "\n")
+    State.lastBriefText = brief
+    writeDumpFile("99_AI_BRIEF.md", brief)
+    writeDumpFile("02_remotes_summary.json", jsonEncodeSafe(sortedRemotes))
+    return brief
+end
+
+-- Flush loop for JSONL logs
+local function flushQueues()
+    if #State.remoteQueue > 0 then
+        local batch = {}
+        for _, item in ipairs(State.remoteQueue) do
+            table.insert(batch, jsonEncodeSafe(item))
+        end
+        State.remoteQueue = {}
+        appendDumpFile("02_remotes_log.jsonl", table.concat(batch, "\n") .. "\n")
+    end
+    if #State.interactionQueue > 0 then
+        local batch = {}
+        for _, item in ipairs(State.interactionQueue) do
+            table.insert(batch, jsonEncodeSafe(item))
+        end
+        State.interactionQueue = {}
+        appendDumpFile("04_interactions_log.jsonl", table.concat(batch, "\n") .. "\n")
+    end
+end
+
+-- Optional Decompiler Runner
+local function dumpClientScripts(statusCb)
+    if not fn_decompile then
+        statusCb("No decompile() on this executor")
+        return
+    end
+    local targets = {}
+    local function gather(root)
+        if not root then return end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("LocalScript") or d:IsA("ModuleScript") then
+                table.insert(targets, d)
+            end
+        end
+    end
+    gather(LocalPlayer:FindFirstChild("PlayerScripts"))
+    gather(ReplicatedFirst)
+    gather(ReplicatedStorage)
+
+    local maxDump = math.min(#targets, 80)
+    for i = 1, maxDump do
+        if State.unloaded then break end
+        local scr = targets[i]
+        statusCb(string.format("Decompiling %d/%d...", i, maxDump))
+        local ok, src = pcall(fn_decompile, scr)
+        if ok and type(src) == "string" and #src > 0 then
+            local safePath = sanitizeFileName(safeFullName(scr):gsub("%.", "_"))
+            writeDumpFile("decompiled/" .. safePath .. ".lua", "-- Path: " .. safeFullName(scr) .. "\n" .. src)
+        end
+        task.wait(0.05)
+    end
+    statusCb(string.format("Decompiled up to %d scripts", maxDump))
+end
+
+-- Initial data collection
+local envReport = collectEnvReport()
+collectServicesTree()
+local latestEntityData = collectPlayerAndEntities()
+local latestAcData = collectScriptsAndAC(false)
+generateAIBrief(envReport, latestEntityData, latestAcData)
+
+installRemoteHooks()
+installInteractionWatchers()
+
+-- Background periodic flush
+task.spawn(function()
+    while not State.unloaded do
+        flushQueues()
+        task.wait(0.75)
+    end
+end)
+
+-- 8. Compact Draggable HUD (PC + Mobile)
+local uiParent = (fn_gethui and safeCall(fn_gethui)) or safeCall(function() return CoreGui end) or LocalPlayer:WaitForChild("PlayerGui")
+local gui = Instance.new("ScreenGui")
+gui.Name = "AI_GameProbe_UI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = uiParent
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 310, 0, 290)
+frame.Position = UDim2.new(0, 18, 0, 80)
+frame.BackgroundColor3 = Color3.fromRGB(20, 23, 31)
+frame.BorderSizePixel = 0
+frame.ClipsDescendants = true
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(54, 62, 82)
+stroke.Thickness = 1
+stroke.Parent = frame
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 32)
+titleBar.BackgroundColor3 = Color3.fromRGB(28, 33, 45)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = frame
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 8)
+titleCorner.Parent = titleBar
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(1, -70, 1, 0)
+titleLbl.Position = UDim2.new(0, 10, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "AI Probe | Place " .. tostring(game.PlaceId)
+titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
+titleLbl.Font = Enum.Font.Code
+titleLbl.TextSize = 13
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = titleBar
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 28, 0, 22)
+minBtn.Position = UDim2.new(1, -62, 0, 5)
+minBtn.BackgroundColor3 = Color3.fromRGB(45, 52, 70)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(230, 236, 245)
+minBtn.Font = Enum.Font.Code
+minBtn.TextSize = 14
+minBtn.Parent = titleBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 5)
+
+local unloadBtn = Instance.new("TextButton")
+unloadBtn.Size = UDim2.new(0, 28, 0, 22)
+unloadBtn.Position = UDim2.new(1, -31, 0, 5)
+unloadBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 60)
+unloadBtn.Text = "X"
+unloadBtn.TextColor3 = Color3.fromRGB(245, 245, 245)
+unloadBtn.Font = Enum.Font.Code
+unloadBtn.TextSize = 13
+unloadBtn.Parent = titleBar
+Instance.new("UICorner", unloadBtn).CornerRadius = UDim.new(0, 5)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -16, 1, -40)
+body.Position = UDim2.new(0, 8, 0, 36)
+body.BackgroundTransparency = 1
+body.Parent = frame
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, 0, 0, 52)
+statusLbl.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
+statusLbl.TextColor3 = Color3.fromRGB(185, 200, 220)
+statusLbl.Font = Enum.Font.Code
+statusLbl.TextSize = 11
+statusLbl.TextWrapped = true
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.TextYAlignment = Enum.TextYAlignment.Top
+statusLbl.Text = "Initializing..."
+statusLbl.Parent = body
+Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 6)
+local stPad = Instance.new("UIPadding")
+stPad.PaddingLeft = UDim.new(0, 6)
+stPad.PaddingRight = UDim.new(0, 6)
+stPad.PaddingTop = UDim.new(0, 4)
+stPad.Parent = statusLbl
+
+local noteBox = Instance.new("TextBox")
+noteBox.Size = UDim2.new(0.65, -4, 0, 28)
+noteBox.Position = UDim2.new(0, 0, 0, 58)
+noteBox.BackgroundColor3 = Color3.fromRGB(30, 35, 48)
+noteBox.PlaceholderText = "Tag action (e.g. Attack, Buy)"
+noteBox.Text = ""
+noteBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+noteBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 150)
+noteBox.Font = Enum.Font.Code
+noteBox.TextSize = 12
+noteBox.ClearTextOnFocus = false
+noteBox.Parent = body
+Instance.new("UICorner", noteBox).CornerRadius = UDim.new(0, 6)
+
+local markBtn = Instance.new("TextButton")
+markBtn.Size = UDim2.new(0.35, 0, 0, 28)
+markBtn.Position = UDim2.new(0.65, 0, 0, 58)
+markBtn.BackgroundColor3 = Color3.fromRGB(46, 134, 222)
+markBtn.Text = "Mark Action"
+markBtn.TextColor3 = Color3.fromRGB(245, 248, 255)
+markBtn.Font = Enum.Font.Code
+markBtn.TextSize = 11
+markBtn.Parent = body
+Instance.new("UICorner", markBtn).CornerRadius = UDim.new(0, 6)
+
+local function makeBtn(text, xScale, yPos, wScale, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -3, 0, 28)
+    b.Position = UDim2.new(xScale, 0, 0, yPos)
+    b.BackgroundColor3 = color
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(235, 240, 248)
+    b.Font = Enum.Font.Code
+    b.TextSize = 11
+    b.Parent = body
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+local spyBtn = makeBtn("Spy: ON", 0, 92, 0.5, Color3.fromRGB(39, 130, 86))
+local ignoreLastBtn = makeBtn("Ignore Last Remote", 0.5, 92, 0.5, Color3.fromRGB(70, 78, 98))
+local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
+local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
+local decompBtn = makeBtn("Dump Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
+local exportBtn = makeBtn("Export Brief", 0.5, 160, 0.5, Color3.fromRGB(46, 134, 222))
+local copyBtn = makeBtn("Copy Brief / Path to Clipboard", 0, 194, 1.0, Color3.fromRGB(42, 49, 66))
+
+local footerLbl = Instance.new("TextLabel")
+footerLbl.Size = UDim2.new(1, 0, 0, 20)
+footerLbl.Position = UDim2.new(0, 0, 0, 228)
+footerLbl.BackgroundTransparency = 1
+footerLbl.Text = "Dir: " .. State.dumpDir
+footerLbl.TextColor3 = Color3.fromRGB(140, 152, 175)
+footerLbl.Font = Enum.Font.Code
+footerLbl.TextSize = 10
+footerLbl.TextXAlignment = Enum.TextXAlignment.Left
+footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
+footerLbl.Parent = body
+
+local customMsg = "Ready. Play normally & click Export when done."
+
+local function refreshStatusText()
+    statusLbl.Text = string.format(
+        "Remotes: %d | Events: %d | NPCs: %d | Scripts: %d\nHook: %s | %s",
+        State.stats.remotesLogged,
+        State.stats.interactionsLogged,
+        State.stats.entitiesFound,
+        State.stats.scriptsFound,
+        State.remoteHooksActive and ("OK(" .. State.hookStatus .. ")") or ("OFF(" .. State.hookStatus .. ")"),
+        customMsg
+    )
+end
+
+-- Dragging (Mouse + Touch)
+do
+    local dragging, dragStart, startPos = false, nil, nil
+    trackConn(titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+-- Button actions
+local minimized = false
+trackConn(minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    frame.Size = minimized and UDim2.new(0, 220, 0, 32) or UDim2.new(0, 310, 0, 290)
+    minBtn.Text = minimized and "+" or "-"
+end))
+
+trackConn(markBtn.MouseButton1Click:Connect(function()
+    local tag = noteBox.Text ~= "" and noteBox.Text or "ManualMark"
+    addBookmark(tag)
+    customMsg = "Marked: " .. tag
+    refreshStatusText()
+end))
+
+trackConn(spyBtn.MouseButton1Click:Connect(function()
+    State.spyEnabled = not State.spyEnabled
+    spyBtn.Text = State.spyEnabled and "Spy: ON" or "Spy: OFF"
+    spyBtn.BackgroundColor3 = State.spyEnabled and Color3.fromRGB(39, 130, 86) or Color3.fromRGB(130, 65, 65)
+end))
+
+trackConn(ignoreLastBtn.MouseButton1Click:Connect(function()
+    if State.lastRemotePath then
+        State.ignoredRemotes[State.lastRemotePath] = true
+        customMsg = "Ignored: " .. State.lastRemotePath:match("[^%.]+$")
+        refreshStatusText()
+    else
+        customMsg = "No remote logged yet"
+        refreshStatusText()
+    end
+end))
+
+trackConn(resnapBtn.MouseButton1Click:Connect(function()
+    customMsg = "Scanning Workspace..."
+    refreshStatusText()
+    task.spawn(function()
+        collectServicesTree()
+        latestEntityData = collectPlayerAndEntities()
+        generateAIBrief(envReport, latestEntityData, latestAcData)
+        customMsg = "World & NPC snapshot updated!"
+        refreshStatusText()
+    end)
+end))
+
+trackConn(gcScanBtn.MouseButton1Click:Connect(function()
+    customMsg = "Running batched GC scan..."
+    refreshStatusText()
+    task.spawn(function()
+        latestAcData = collectScriptsAndAC(true)
+        generateAIBrief(envReport, latestEntityData, latestAcData)
+        customMsg = "GC Done (hits: " .. tostring(State.stats.gcHits) .. ")"
+        refreshStatusText()
+    end)
+end))
+
+trackConn(decompBtn.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        dumpClientScripts(function(msg)
+            customMsg = msg
+            refreshStatusText()
+        end)
+    end)
+end))
+
+trackConn(exportBtn.MouseButton1Click:Connect(function()
+    flushQueues()
+    latestEntityData = collectPlayerAndEntities()
+    generateAIBrief(envReport, latestEntityData, latestAcData)
+    customMsg = "Exported 99_AI_BRIEF.md!"
+    refreshStatusText()
+end))
+
+trackConn(copyBtn.MouseButton1Click:Connect(function()
+    flushQueues()
+    generateAIBrief(envReport, latestEntityData, latestAcData)
+    if fn_setclipboard then
+        local payload = FileSystemReady and ("Dump saved at: " .. State.dumpDir .. "\n\n" .. State.lastBriefText) or State.lastBriefText
+        pcall(fn_setclipboard, payload)
+        customMsg = "Copied brief to clipboard!"
+    else
+        customMsg = "No setclipboard; read " .. State.dumpDir
+    end
+    refreshStatusText()
+end))
+
+-- Cleanup / Unload
+local function cleanup()
+    if State.unloaded then return end
+    State.unloaded = true
+    State.spyEnabled = false
+    pcall(flushQueues)
+
+    -- Restore hooks safely if possible
+    if State.unhookNamecall then
+        pcall(State.unhookNamecall)
+        State.unhookNamecall = nil
+    end
+    if State.oldFireServer and fn_hookfunction then
+        local re = Instance.new("RemoteEvent")
+        pcall(fn_hookfunction, re.FireServer, State.oldFireServer)
+        re:Destroy()
+    end
+    if State.oldInvokeServer and fn_hookfunction then
+        local rf = Instance.new("RemoteFunction")
+        pcall(fn_hookfunction, rf.InvokeServer, State.oldInvokeServer)
+        rf:Destroy()
+    end
+
+    for _, conn in ipairs(State.connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    State.connections = {}
+    if gui and gui.Parent then
+        pcall(function() gui:Destroy() end)
+    end
+end
+
+fn_getgenv().__AI_PROBE_CLEANUP = cleanup
+trackConn(unloadBtn.MouseButton1Click:Connect(cleanup))
+trackConn(Players.PlayerRemoving:Connect(function(p)
+    if p == LocalPlayer then
+        pcall(flushQueues)
+        pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
+    end
+end))
+
+-- Periodic UI counter refresh
+task.spawn(function()
+    while not State.unloaded do
+        refreshStatusText()
+        task.wait(0.5)
+    end
+end)
