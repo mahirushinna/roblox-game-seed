@@ -1,5 +1,5 @@
 --[[
-    monica | SBO:R Safe Hub v2.7
+    monica | SBO:R Safe Hub v2.8
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
     - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
@@ -183,6 +183,7 @@ local State = {
     lastSkillPoll = 0,
     lastCdRaw = "",
     lastCdTbl = nil,
+    lastCdChangedAt = 0,
     skillConfirmedMethod = nil,
     lastNoclipScan = 0,
     lastSkillBySlot = {},
@@ -750,22 +751,79 @@ local function isGuiVisibleOnScreen(inst)
     return true
 end
 
-local DUMMY_CONN = { Disconnect = function() end }
-local DUMMY_SIGNAL = { Connect = function() return DUMMY_CONN end, Once = function() return DUMMY_CONN end }
+local function makeMiniSignal()
+    local list = {}
+    local sig = {}
+    function sig:Connect(fn)
+        local entry = { fn = fn, active = true, once = false }
+        if type(fn) == "function" then
+            table.insert(list, entry)
+        end
+        return {
+            Connected = true,
+            Disconnect = function(c)
+                entry.active = false
+                c.Connected = false
+            end,
+        }
+    end
+    function sig:Once(fn)
+        local entry = { fn = fn, active = true, once = true }
+        if type(fn) == "function" then
+            table.insert(list, entry)
+        end
+        return {
+            Connected = true,
+            Disconnect = function(c)
+                entry.active = false
+                c.Connected = false
+            end,
+        }
+    end
+    function sig:_fire(...)
+        local snap = {}
+        for _, e in ipairs(list) do
+            if e.active then table.insert(snap, e) end
+        end
+        for _, e in ipairs(snap) do
+            if e.active then
+                if e.once then e.active = false end
+                task.spawn(pcall, e.fn, ...)
+            end
+        end
+    end
+    return sig
+end
 
 local function makeTouchInputObj(btn, stateEnum)
     local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
     local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
-    return {
+    local changedSig = makeMiniSignal()
+    local propSigs = {}
+    local obj = {
         UserInputType = Enum.UserInputType.Touch,
         UserInputState = stateEnum,
         KeyCode = Enum.KeyCode.Unknown,
         Position = Vector3.new(cx, cy, 0),
         Delta = Vector3.zero,
-        Changed = DUMMY_SIGNAL,
-        GetPropertyChangedSignal = function() return DUMMY_SIGNAL end,
+        Changed = changedSig,
+        GetPropertyChangedSignal = function(_, prop)
+            local key = tostring(prop or "")
+            if not propSigs[key] then
+                propSigs[key] = makeMiniSignal()
+            end
+            return propSigs[key]
+        end,
         IsModifierKeyDown = function() return false end,
     }
+    obj._emitState = function(newState)
+        obj.UserInputState = newState
+        changedSig:_fire("UserInputState")
+        if propSigs["UserInputState"] then
+            propSigs["UserInputState"]:_fire()
+        end
+    end
+    return obj
 end
 
 local function hasSignalConns(sig)
@@ -887,7 +945,29 @@ local function inspectSkillOrb(keyFrame, keyChar)
     if not isGuiVisibleOnScreen(keyFrame) then
         return false, "an"
     end
-    -- Inspect SBO_SkillPipeline.CD JSON with string-change caching (no 60fps JSONDecode)
+    -- 1. Live visible countdown text on KeyF is the most authoritative signal
+    local sawKeyLabel = false
+    for _, d in ipairs(keyFrame:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and (d.TextTransparency or 0) < 0.95 then
+            local txt = string.gsub(d.Text or "", "^%s*(.-)%s*$", "%1")
+            if txt ~= "" then
+                if string.upper(txt) == keyChar then
+                    sawKeyLabel = true
+                elseif string.match(txt, "^%d+%.?%d*s?$") then
+                    local num = tonumber((string.gsub(txt, "s$", "")))
+                    if num and num > 0 then
+                        return false, txt
+                    end
+                end
+            end
+        end
+    end
+    -- If the orb clearly displays its ready letter ("F") with no countdown number, it is ready!
+    if sawKeyLabel then
+        return true, "ready"
+    end
+
+    -- 2. Fallback: inspect SBO_SkillPipeline.CD JSON safely (handles both epoch/clock timestamps and durations)
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local pipe = pgui and pgui:FindFirstChild("SBO_SkillPipeline")
     local cdVal = pipe and pipe:FindFirstChild("CD")
@@ -895,6 +975,7 @@ local function inspectSkillOrb(keyFrame, keyChar)
         local raw = cdVal.Value
         if raw ~= State.lastCdRaw then
             State.lastCdRaw = raw
+            State.lastCdChangedAt = os.clock()
             if raw ~= "" and raw ~= "{}" then
                 local okJ, tbl = pcall(function()
                     return game:GetService("HttpService"):JSONDecode(raw)
@@ -907,19 +988,17 @@ local function inspectSkillOrb(keyFrame, keyChar)
         if State.lastCdTbl then
             local entry = State.lastCdTbl[keyChar] or State.lastCdTbl["Key" .. keyChar] or State.lastCdTbl[string.lower(keyChar)]
             if type(entry) == "number" and entry > 0 then
-                return false, string.format("%.1fs", entry)
-            end
-        end
-    end
-    for _, d in ipairs(keyFrame:GetDescendants()) do
-        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and (d.TextTransparency or 0) < 0.95 then
-            local txt = string.gsub(d.Text or "", "^%s*(.-)%s*$", "%1")
-            if txt ~= "" and string.upper(txt) ~= keyChar then
-                if string.match(txt, "^%d+%.?%d*s?$") then
-                    local num = tonumber((string.gsub(txt, "s$", "")))
-                    if num and num > 0 then
-                        return false, txt
-                    end
+                local rem = 0
+                if entry > 1e9 then
+                    local okT, srvNow = pcall(function() return workspace:GetServerTimeNow() end)
+                    rem = entry - ((okT and type(srvNow) == "number") and srvNow or os.time())
+                elseif entry > 300 then
+                    rem = entry - os.clock()
+                else
+                    rem = entry - (os.clock() - (State.lastCdChangedAt or 0))
+                end
+                if rem > 0.05 then
+                    return false, string.format("%.1fs", rem)
                 end
             end
         end
@@ -983,10 +1062,25 @@ local function fireGuiPairedTouch(btn)
     task.delay(0.06, function()
         if State.unloaded then return end
         pcall(function()
-            sharedInp.UserInputState = Enum.UserInputState.End
+            if sharedInp._emitState then
+                sharedInp._emitState(Enum.UserInputState.End)
+            else
+                sharedInp.UserInputState = Enum.UserInputState.End
+            end
             local okE, eSig = pcall(function() return btn.InputEnded end)
             if okE and eSig then
                 fireSignalWithConns(eSig, sharedInp, false)
+            end
+            local par = btn.Parent
+            if par and par:IsA("GuiObject") then
+                local okPE, peSig = pcall(function() return par.InputEnded end)
+                if okPE and peSig and hasSignalConns(peSig) then
+                    fireSignalWithConns(peSig, sharedInp, false)
+                end
+            end
+            local okU, uSig = pcall(function() return btn.MouseButton1Up end)
+            if okU and uSig and hasSignalConns(uSig) then
+                fireSignalWithConns(uSig)
             end
         end)
     end)
