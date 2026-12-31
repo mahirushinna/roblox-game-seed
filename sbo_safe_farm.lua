@@ -1,5 +1,5 @@
 --[[
-    monica | SBO:R Safe Hub v2.6
+    monica | SBO:R Safe Hub v2.7
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
     - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
@@ -183,9 +183,7 @@ local State = {
     lastSkillPoll = 0,
     lastCdRaw = "",
     lastCdTbl = nil,
-    cachedUisBeg = nil,
-    cachedUisEnd = nil,
-    cachedUisTs = 0,
+    skillConfirmedMethod = nil,
     lastNoclipScan = 0,
     lastSkillBySlot = {},
     skillPressPendingUntil = 0,
@@ -770,19 +768,6 @@ local function makeTouchInputObj(btn, stateEnum)
     }
 end
 
-local function makeKeyInputObj(keyCode, stateEnum)
-    return {
-        UserInputType = Enum.UserInputType.Keyboard,
-        UserInputState = stateEnum,
-        KeyCode = keyCode,
-        Position = Vector3.zero,
-        Delta = Vector3.zero,
-        Changed = DUMMY_SIGNAL,
-        GetPropertyChangedSignal = function() return DUMMY_SIGNAL end,
-        IsModifierKeyDown = function() return false end,
-    }
-end
-
 local function hasSignalConns(sig)
     if not sig then return false end
     if fn_getconnections then
@@ -844,55 +829,6 @@ local function fireSignalWithConns(sig, ...)
         end
     end
     return false, false
-end
-
-local function collectScopedUisFns(sigName)
-    local out = {}
-    if not fn_getconnections then return out end
-    local okS, sig = pcall(function() return UserInputService[sigName] end)
-    if not okS or not sig then return out end
-    local okC, conns = pcall(fn_getconnections, sig)
-    if not okC or type(conns) ~= "table" then return out end
-    for _, c in ipairs(conns) do
-        if c and (c.Enabled == nil or c.Enabled) and type(c.Function) == "function" then
-            local srcName = ""
-            if type(debug) == "table" and type(debug.info) == "function" then
-                local okI, s = pcall(debug.info, c.Function, "s")
-                if okI and type(s) == "string" then
-                    srcName = s
-                end
-            end
-            if srcName ~= "" and (
-                string.find(srcName, "SkillBar", 1, true)
-                or string.find(srcName, "CombatHUD", 1, true)
-                or string.find(srcName, "CombatClient", 1, true)
-                or string.find(srcName, "SlotHud", 1, true)
-                or string.find(srcName, "M18_InputKeyDown", 1, true)
-                or string.find(srcName, "InputKeyUp", 1, true)
-                or string.find(srcName, "SkillPredict", 1, true)
-            ) then
-                table.insert(out, c.Function)
-            end
-        end
-    end
-    return out
-end
-
-local function fireScopedUIS(sigName, inputObj, gameProcessed)
-    local now = os.clock()
-    if (now - State.cachedUisTs) >= 15 or not State.cachedUisBeg or not State.cachedUisEnd then
-        State.cachedUisBeg = collectScopedUisFns("InputBegan")
-        State.cachedUisEnd = collectScopedUisFns("InputEnded")
-        State.cachedUisTs = now
-    end
-    local list = (sigName == "InputBegan") and State.cachedUisBeg or State.cachedUisEnd
-    if not list or #list == 0 then return false end
-    local fired = false
-    for _, fn in ipairs(list) do
-        task.spawn(pcall, fn, inputObj, gameProcessed)
-        fired = true
-    end
-    return fired
 end
 
 local function triggerGuiButton(btn)
@@ -1057,24 +993,7 @@ local function fireGuiPairedTouch(btn)
     return true
 end
 
-local function fireScopedKeyCode(keyCode)
-    local kInp = makeKeyInputObj(keyCode, Enum.UserInputState.Begin)
-    State.skillPressPendingUntil = os.clock() + 0.14
-    local fired = fireScopedUIS("InputBegan", kInp, false)
-    if not fired then
-        State.skillPressPendingUntil = 0
-        return false
-    end
-    task.delay(0.06, function()
-        if State.unloaded then return end
-        pcall(function()
-            kInp.UserInputState = Enum.UserInputState.End
-            fireScopedUIS("InputEnded", kInp, false)
-        end)
-    end)
-    return true
-end
-
+-- Button-only skill triggers (M1..M3); NEVER touches UserInputService getconnections
 local function triggerSkillOrb(keyFrame, methodIdx)
     if not isGuiVisibleOnScreen(keyFrame) then return false end
     local pad = keyFrame:FindFirstChild("HitPad")
@@ -1082,17 +1001,15 @@ local function triggerSkillOrb(keyFrame, methodIdx)
         return (pad and fireGuiTapOnly(pad)) or false
     elseif methodIdx == 2 then
         return fireGuiTapOnly(keyFrame)
-    elseif methodIdx == 3 then
+    else
         if pad and fireGuiPairedTouch(pad) then return true end
         return fireGuiPairedTouch(keyFrame)
-    else
-        return fireScopedKeyCode(Enum.KeyCode.F)
     end
 end
 
 local function triggerSkillSafe()
     local now = os.clock()
-    if now - State.lastSkillPoll < 0.35 then
+    if now - State.lastSkillPoll < 0.25 then
         return false
     end
     State.lastSkillPoll = now
@@ -1109,27 +1026,44 @@ local function triggerSkillSafe()
             local readyF, detailF = inspectSkillOrb(keyF, "F")
             if not readyF then
                 if detailF ~= "an" then
+                    -- Cooldown confirmed: lock in the working button method
+                    if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) <= 2.5 then
+                        State.skillConfirmedMethod = State.skillMethodIdx
+                    end
                     State.skillFailCount = 0
                     State.skillBackoffUntil = 0
                 end
-            elseif now - State.lastSkillTime >= 1.10 then
-                -- If previous attempt did NOT start cooldown after >=1.0s, rotate method safely
-                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 1.00 and (now - State.lastSkillFiredTime) <= 3.5 then
+            elseif now - State.lastSkillTime >= 0.80 then
+                -- If an M1 swing just started (<0.30s ago), pause next M1 briefly so F lands cleanly between swings
+                if (now - State.lastAttackTime) < 0.30 and State.skillFailCount < 2 then
+                    State.lastAttackTime = math.max(State.lastAttackTime, now + 0.18)
+                end
+
+                -- Only rotate among button methods M1..M3; keep confirmed method locked unless it fails repeatedly
+                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 0.75 and (now - State.lastSkillFiredTime) <= 3.5 then
                     State.skillFailCount = State.skillFailCount + 1
-                    State.skillMethodIdx = (State.skillMethodIdx % 4) + 1
-                    if State.skillFailCount >= 4 then
-                        State.skillBackoffUntil = now + 2.5
+                    if not State.skillConfirmedMethod then
+                        State.skillMethodIdx = (State.skillMethodIdx % 3) + 1
+                    elseif State.skillFailCount >= 4 then
+                        State.skillConfirmedMethod = nil
+                        State.skillMethodIdx = (State.skillMethodIdx % 3) + 1
+                    end
+                    if State.skillFailCount >= 5 then
+                        State.skillBackoffUntil = now + 2.0
                         State.skillFailCount = 0
                         return false
                     end
                 end
+
                 State.lastSkillTime = now
-                for step = 0, 3 do
-                    local m = ((State.skillMethodIdx - 1 + step) % 4) + 1
+                local startM = State.skillConfirmedMethod or State.skillMethodIdx
+                if startM < 1 or startM > 3 then startM = 1 end
+                for step = 0, 2 do
+                    local m = ((startM - 1 + step) % 3) + 1
                     if triggerSkillOrb(keyF, m) then
                         State.skillMethodIdx = m
                         State.lastSkillFiredTime = now
-                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.12)
+                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.22)
                         return true
                     end
                 end
@@ -1146,7 +1080,7 @@ local function triggerSkillSafe()
                     local pad = kf:FindFirstChild("HitPad")
                     if (pad and fireGuiTapOnly(pad)) or fireGuiTapOnly(kf) then
                         State.lastSkillFiredTime = now
-                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.12)
+                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.20)
                         return true
                     end
                 end
