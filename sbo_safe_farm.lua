@@ -131,7 +131,11 @@ local State = {
     targetIsBoss = false,
     goFieldActive = false,
     goBossPadActive = false,
+    goShopActive = false,
     lastBossPadTry = 0,
+    shopTargets = {},
+    shopIdx = 1,
+    shopSummarySub = nil,
     autoSearchIdx = 1,
     wasNoclip = false,
     wasSubmerged = false,
@@ -617,9 +621,10 @@ end
 -- =========================================================================
 local function isNoclipNeeded()
     if Config.noclip or Config.fly then return true end
-    if (Config.autoFarm or State.goFieldActive or State.goBossPadActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
+    if (Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
         return true
     end
+    if State.goShopActive then return true end
     return false
 end
 
@@ -808,7 +813,7 @@ local function getWaypointPart(idx)
     return nil
 end
 
-local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly)
+local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly, speedOverride)
     local myPos = root.Position
     if not forceFly and Config.moveMode == "Walk" then
         if os.clock() - State.lastMoveTime >= 0.25 then
@@ -831,7 +836,8 @@ local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly)
         end
     else
         local delta = targetPos - myPos
-        local stepDist = math.min(delta.Magnitude, Config.flySpeed * math.min(dt, 0.05))
+        local spd = speedOverride or Config.flySpeed
+        local stepDist = math.min(delta.Magnitude, spd * math.min(dt, 0.05))
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
         if delta.Magnitude > 0.2 then
@@ -878,7 +884,7 @@ end
 local function stepSafeMoveSpeed(dt)
     local preset = MOVE_SPEED_PRESETS[Config.moveSpeedIdx]
     if not preset or preset.extra <= 0 then return end
-    if Config.fly or Config.autoFarm or State.goFieldActive or State.goBossPadActive then return end
+    if Config.fly or Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive then return end
 
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then return end
@@ -971,6 +977,266 @@ local function findBestMob(playerPos)
     return bestMob, bestBoss
 end
 
+-- =========================================================================
+-- 5B. SHOP & MERCHANT NPC SCANNER + RESOLVER
+-- =========================================================================
+local function getCurrentFloorNum()
+    local gl = workspace:FindFirstChild("GameLoader")
+    local opts = gl and gl:FindFirstChild("Options")
+    local fl = opts and opts:FindFirstChild("Floor")
+    if fl and tonumber(fl.Value) and tonumber(fl.Value) >= 1 then
+        return tonumber(fl.Value)
+    end
+    local ps = LocalPlayer:FindFirstChild("PlayerStats")
+    local lf = ps and ps:FindFirstChild("LastFloor")
+    if lf and tonumber(lf.Value) and tonumber(lf.Value) >= 1 then
+        return tonumber(lf.Value)
+    end
+    return 1
+end
+
+local function extractInteractionPos(inst)
+    if not inst then return nil, false end
+    if inst:IsA("BasePart") then
+        return inst.Position, true
+    end
+    for _, key in ipairs({ "ProxBase", "HumanoidRootPart", "Head", "UpperTorso", "Torso", "T1", "ProxBase2" }) do
+        local p = inst:FindFirstChild(key)
+        if p and p:IsA("BasePart") then
+            return p.Position, true
+        end
+    end
+    local anyPart = inst:FindFirstChildWhichIsA("BasePart", true)
+    if anyPart then
+        return anyPart.Position, true
+    end
+    if inst:IsA("Model") then
+        local okP, piv = pcall(function() return inst:GetPivot() end)
+        if okP and piv and (piv.Position - Vector3.zero).Magnitude > 5 then
+            return piv.Position, false
+        end
+    end
+    return nil, false
+end
+
+local function isShopKeyword(str)
+    if type(str) ~= "string" or str == "" then return false end
+    local l = string.lower(str)
+    for _, kw in ipairs({ "shop", "merchant", "potion", "gear", "smith", "blacksmith", "cut", "armor", "armour", "weapon", "store", "vendor", "buy", "sell" }) do
+        if string.find(l, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function describeMerchantLabel(merchant, idx)
+    if merchant:GetAttribute("PassMerchantCompanion") then
+        return "Pass Companion (Shop)"
+    end
+    for _, attrName in ipairs({ "ShopName", "DialogueKey", "Title", "MerchantName" }) do
+        local av = merchant:GetAttribute(attrName)
+        if type(av) == "string" and av ~= "" then
+            return av
+        end
+    end
+    local interactTxt = merchant:FindFirstChild("InteractText")
+    if interactTxt and interactTxt:IsA("StringValue") and interactTxt.Value ~= "" then
+        return interactTxt.Value
+    end
+    local itemsPreview = {}
+    local itemsFolder = merchant:FindFirstChild("Items")
+    if itemsFolder then
+        for _, ch in ipairs(itemsFolder:GetChildren()) do
+            if #itemsPreview < 2 then
+                table.insert(itemsPreview, ch.Name)
+            end
+        end
+    end
+    local guildNpc = merchant:FindFirstChild("GuildNPC")
+    local baseLabel = guildNpc and ("Guild Merchant #" .. tostring(idx)) or ("Merchant #" .. tostring(idx))
+    if #itemsPreview > 0 then
+        return baseLabel .. " (" .. table.concat(itemsPreview, ", ") .. ")"
+    end
+    return baseLabel
+end
+
+local function scanShopNPCs()
+    local list = {}
+    local _, root = getCharRootHum()
+    local baseY = root and root.Position.Y or 252
+    local floorNum = getCurrentFloorNum()
+
+    local function hasDuplicateNearXZ(xzVec, radius)
+        for _, item in ipairs(list) do
+            local ix = item.pos.X - xzVec.X
+            local iz = item.pos.Z - xzVec.Z
+            if math.sqrt(ix * ix + iz * iz) <= radius then
+                return item
+            end
+        end
+        return nil
+    end
+
+    -- 1. FloorAtlas official shop markers (works across whole floor even before streaming)
+    pcall(function()
+        local mods = ReplicatedStorage:FindFirstChild("Modules")
+        local shared = mods and mods:FindFirstChild("Shared")
+        local atlasMod = shared and shared:FindFirstChild("FloorAtlas")
+        if atlasMod then
+            local okReq, atlas = pcall(require, atlasMod)
+            if okReq and type(atlas) == "table" then
+                local fEntry = atlas[floorNum] or atlas[tostring(floorNum)]
+                local map = fEntry and fEntry.map
+                if map and type(map.shops) == "table" then
+                    for _, s in ipairs(map.shops) do
+                        if type(s) == "table" and type(s.at) == "table" and s.at[1] and s.at[2] then
+                            local estY = baseY
+                            if s.wp then
+                                local wpPart = getWaypointPart(s.wp)
+                                if wpPart then estY = wpPart.Position.Y + 3 end
+                            end
+                            local pos = Vector3.new(tonumber(s.at[1]), estY, tonumber(s.at[2]))
+                            table.insert(list, {
+                                name = tostring(s.name or "Shop"),
+                                kind = "MapShop",
+                                pos = pos,
+                                wpNum = s.wp,
+                                instance = nil,
+                                hasExactY = false,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    -- 2. Live Workspace.Interactions (PassMerchant, Shop Doors, Merchants, Shop Prompts)
+    local interactions = workspace:FindFirstChild("Interactions")
+    if interactions then
+        local passM = interactions:FindFirstChild("PassMerchant")
+        if passM then
+            local pPos, exactY = extractInteractionPos(passM)
+            if pPos then
+                table.insert(list, {
+                    name = "Pass Merchant (Shop)",
+                    kind = "PassMerchant",
+                    pos = pPos + Vector3.new(0, 3, 0),
+                    instance = passM,
+                    hasExactY = exactY,
+                })
+            end
+        end
+
+        local mCounter = 0
+        for _, obj in ipairs(interactions:GetChildren()) do
+            if obj.Name == "Door" then
+                local placeVal = obj:FindFirstChild("Place")
+                if placeVal and placeVal:IsA("StringValue") and isShopKeyword(placeVal.Value) then
+                    local dPos, exactY = extractInteractionPos(obj)
+                    if dPos then
+                        local dup = hasDuplicateNearXZ(dPos, 24)
+                        if dup and dup.kind == "MapShop" then
+                            dup.instance = obj
+                            dup.pos = dPos + Vector3.new(0, 3, 0)
+                            dup.hasExactY = exactY
+                        else
+                            table.insert(list, {
+                                name = placeVal.Value .. " (Cua)",
+                                kind = "ShopDoor",
+                                pos = dPos + Vector3.new(0, 3, 0),
+                                instance = obj,
+                                hasExactY = exactY,
+                            })
+                        end
+                    end
+                end
+            elseif obj.Name == "Merchant" then
+                mCounter = mCounter + 1
+                local mPos, exactY = extractInteractionPos(obj)
+                if mPos then
+                    local label = describeMerchantLabel(obj, mCounter)
+                    local dup = hasDuplicateNearXZ(mPos, 16)
+                    if dup and dup.kind == "MapShop" then
+                        dup.instance = obj
+                        dup.pos = mPos + Vector3.new(0, 3, 0)
+                        dup.hasExactY = exactY
+                    else
+                        table.insert(list, {
+                            name = label,
+                            kind = "Merchant",
+                            pos = mPos + Vector3.new(0, 3, 0),
+                            instance = obj,
+                            hasExactY = exactY,
+                        })
+                    end
+                end
+            end
+        end
+
+        -- Fallback: any ProximityPrompt in Interactions mentioning shop/buy/sell/merchant
+        for _, desc in ipairs(interactions:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") and (isShopKeyword(desc.ObjectText) or isShopKeyword(desc.ActionText)) then
+                local host = desc.Parent
+                while host and not host:IsA("BasePart") do
+                    host = host.Parent
+                end
+                if host and host:IsA("BasePart") then
+                    local dup = hasDuplicateNearXZ(host.Position, 16)
+                    if not dup then
+                        local title = (desc.ObjectText ~= "" and desc.ObjectText) or desc.ActionText
+                        table.insert(list, {
+                            name = title .. " (NPC)",
+                            kind = "PromptShop",
+                            pos = host.Position + Vector3.new(0, 3, 0),
+                            instance = host,
+                            hasExactY = true,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    if root then
+        table.sort(list, function(a, b)
+            return (a.pos - root.Position).Magnitude < (b.pos - root.Position).Magnitude
+        end)
+    end
+
+    State.shopTargets = list
+    if #list == 0 then
+        State.shopIdx = 1
+    elseif State.shopIdx > #list then
+        State.shopIdx = 1
+    end
+    return list
+end
+
+local function resolveShopTargetPos(entry, rootPos)
+    if entry.instance and entry.instance.Parent then
+        local livePos, exactY = extractInteractionPos(entry.instance)
+        if livePos then
+            entry.pos = livePos + Vector3.new(0, 3, 0)
+            entry.hasExactY = exactY
+        end
+    end
+
+    local horizDist = math.sqrt((entry.pos.X - rootPos.X) ^ 2 + (entry.pos.Z - rootPos.Z) ^ 2)
+    if horizDist <= 160 then
+        local char = LocalPlayer.Character
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = char and { char } or {}
+        local hit = workspace:Raycast(Vector3.new(entry.pos.X, rootPos.Y + 80, entry.pos.Z), Vector3.new(0, -180, 0), params)
+        if hit and not entry.hasExactY then
+            return Vector3.new(entry.pos.X, hit.Position.Y + 3.8, entry.pos.Z)
+        end
+    end
+    return entry.pos
+end
+
 local function stepSafeFarm(dt)
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then
@@ -1046,6 +1312,32 @@ local function stepSafeFarm(dt)
             State.statusMsg = string.format("Retreat HP %.0f%%...", hpPct * 100)
             return
         end
+    end
+
+    -- Manual "Fly to Shop NPC" runner
+    if State.goShopActive then
+        State.activeSupineCF = nil
+        hum.AutoRotate = true
+        local entry = State.shopTargets[State.shopIdx]
+        if not entry then
+            State.goShopActive = false
+            State.statusMsg = "No shop selected"
+            return
+        end
+        local targetPos = resolveShopTargetPos(entry, root.Position)
+        local d = (targetPos - root.Position).Magnitude
+        if d <= 8 then
+            State.goShopActive = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            hum:MoveTo(root.Position)
+            State.statusMsg = "Arrived: " .. entry.name
+            notify("Shop Tele", "Da toi " .. entry.name .. "!", 2.5)
+        else
+            moveTowardsPoint(root, hum, targetPos, nil, dt, true, math.max(Config.flySpeed, 95))
+            State.statusMsg = string.format("Tele -> %s (%.0fm)", entry.name, d)
+        end
+        return
     end
 
     local lv = getPlayerLevelExp()
@@ -1725,7 +2017,7 @@ end
 
 local function createTab(name, glyph, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 32)
+    btn.Size = UDim2.new(1, 0, 0, 29)
     btn.BackgroundColor3 = C.bgCard
     btn.BackgroundTransparency = 1
     btn.Text = ""
@@ -1965,8 +2257,15 @@ end
 local pInfo = createTab("Info", "i", 1)
 local pFarm = createTab("Farm", "*", 2)
 local pBoss = createTab("Boss", "!", 3)
-local pMove = createTab("Move", ">", 4)
-local pEsp  = createTab("ESP",  "#", 5)
+local pShop = createTab("Shop", "$", 4)
+local pMove = createTab("Move", ">", 5)
+local pEsp  = createTab("ESP",  "#", 6)
+
+-- Auto-rescan shops whenever opening the Shop tab so newly streamed town merchants appear
+trackConn(TabButtons["Shop"].btn.MouseButton1Click:Connect(function()
+    scanShopNPCs()
+    for _, r in ipairs(State.uiRefreshers) do pcall(r) end
+end))
 
 -- ---- TAB: INFO ----
 local infoSummaryCard, _, infoSummarySub = makeCardBase(pInfo, "Trang thai He thong & Adonis", "Dang khoi tao...", 46, 1)
@@ -2091,6 +2390,7 @@ addActionCard(pBoss, "Bay Toi Bai Boss F1", "Fierce Bulbous Bull (1519, 255, -24
         Config.fly = false
         flyPad.Visible = false
         State.goFieldActive = false
+        State.goShopActive = false
         notify("Boss F1", "Dang bay toi toa do 1519, -2421...", 2.4)
     end
 end, 5)
@@ -2107,6 +2407,118 @@ addActionCard(pBoss, "Quet Boss Dang Spawn", "Kiem tra Workspace.Mobs tim IsBoss
         notify("Tim Thay Boss!", table.concat(names, ", "), 3.2)
     end
 end, 6)
+
+-- ---- TAB: SHOP / NPC ----
+local _, _, shopSummarySub = makeCardBase(pShop, "Cua Hang & NPC Ban Do", "Dang quet danh sach Shop...", 44, 1)
+State.shopSummarySub = shopSummarySub
+
+do
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, 0, 0, 62)
+    card.BackgroundColor3 = C.bgCard
+    card.BorderSizePixel = 0
+    card.LayoutOrder = 2
+    card.Parent = pShop
+    addCorner(card, 8)
+    addStroke(card, C.border, 1, 0.35)
+
+    local hdrLbl = Instance.new("TextLabel")
+    hdrLbl.Position = UDim2.new(0, 10, 0, 5)
+    hdrLbl.Size = UDim2.new(1, -20, 0, 16)
+    hdrLbl.BackgroundTransparency = 1
+    hdrLbl.Font = Enum.Font.GothamSemibold
+    hdrLbl.TextSize = 11
+    hdrLbl.TextColor3 = C.textMain
+    hdrLbl.TextXAlignment = Enum.TextXAlignment.Left
+    hdrLbl.Text = "Chon NPC Shop"
+    hdrLbl.Parent = card
+
+    local prevBtn = Instance.new("TextButton")
+    prevBtn.Size = UDim2.fromOffset(30, 26)
+    prevBtn.Position = UDim2.new(0, 10, 0, 28)
+    prevBtn.BackgroundColor3 = C.bgCardAlt
+    prevBtn.Font = Enum.Font.GothamBold
+    prevBtn.TextSize = 13
+    prevBtn.TextColor3 = C.textMain
+    prevBtn.Text = "<"
+    prevBtn.Parent = card
+    addCorner(prevBtn, 7)
+
+    local shopPickBtn = Instance.new("TextButton")
+    shopPickBtn.Size = UDim2.new(1, -88, 0, 26)
+    shopPickBtn.Position = UDim2.new(0, 44, 0, 28)
+    shopPickBtn.BackgroundColor3 = C.bgSide
+    shopPickBtn.Font = Enum.Font.GothamBold
+    shopPickBtn.TextSize = 10
+    shopPickBtn.TextColor3 = C.accent
+    shopPickBtn.TextTruncate = Enum.TextTruncate.AtEnd
+    shopPickBtn.Text = "Chua co NPC"
+    shopPickBtn.Parent = card
+    addCorner(shopPickBtn, 7)
+    addStroke(shopPickBtn, C.border, 1, 0.25)
+
+    local nextBtn = Instance.new("TextButton")
+    nextBtn.Size = UDim2.fromOffset(30, 26)
+    nextBtn.Position = UDim2.new(1, -40, 0, 28)
+    nextBtn.BackgroundColor3 = C.bgCardAlt
+    nextBtn.Font = Enum.Font.GothamBold
+    nextBtn.TextSize = 13
+    nextBtn.TextColor3 = C.textMain
+    nextBtn.Text = ">"
+    nextBtn.Parent = card
+    addCorner(nextBtn, 7)
+
+    local function syncShopSelector()
+        local total = #State.shopTargets
+        if total == 0 then
+            hdrLbl.Text = "Chon NPC Shop (0)"
+            shopPickBtn.Text = "Khong tim thay — bam Quet Lai"
+            return
+        end
+        local entry = State.shopTargets[State.shopIdx]
+        local _, root = getCharRootHum()
+        local distTxt = root and string.format(" (%.0fm)", (entry.pos - root.Position).Magnitude) or ""
+        hdrLbl.Text = string.format("Chon NPC Shop (%d/%d)", State.shopIdx, total)
+        shopPickBtn.Text = entry.name .. distTxt
+    end
+    table.insert(State.uiRefreshers, syncShopSelector)
+
+    local function stepShopIdx(delta)
+        if #State.shopTargets == 0 then scanShopNPCs() end
+        if #State.shopTargets == 0 then return end
+        State.shopIdx = ((State.shopIdx - 1 + delta) % #State.shopTargets) + 1
+        for _, r in ipairs(State.uiRefreshers) do pcall(r) end
+    end
+
+    trackConn(prevBtn.MouseButton1Click:Connect(function() stepShopIdx(-1) end))
+    trackConn(nextBtn.MouseButton1Click:Connect(function() stepShopIdx(1) end))
+    trackConn(shopPickBtn.MouseButton1Click:Connect(function() stepShopIdx(1) end))
+end
+
+addActionCard(pShop, "Tele Den NPC Shop", "Tu tat Farm va bay xuyen tuong toi NPC da chon", "Tele Shop", C.accentDark, function()
+    if #State.shopTargets == 0 then scanShopNPCs() end
+    local entry = State.shopTargets[State.shopIdx]
+    if not entry then
+        notify("Shop Tele", "Chua tim thay NPC Shop nao de tele!", 2.5)
+        return
+    end
+    State.goShopActive = not State.goShopActive
+    if State.goShopActive then
+        Config.autoFarm = false
+        Config.fly = false
+        flyPad.Visible = false
+        State.goFieldActive = false
+        State.goBossPadActive = false
+        notify("Shop Tele", "Dang tele toi: " .. entry.name, 2.4)
+    else
+        State.statusMsg = "Shop Tele: Stopped"
+    end
+end, 3)
+
+addActionCard(pShop, "Quet Lai NPC Shop", "Cap nhat lai cac Shop & Merchant gan ban", "Quet Lai", Color3.fromRGB(37, 99, 235), function()
+    local list = scanShopNPCs()
+    notify("Shop Scanner", "Tim thay " .. #list .. " NPC/Cua hang Shop!", 2.4)
+end, 4)
 
 -- ---- TAB: MOVE ----
 addToggleCard(pMove, "Fly (Bay Tu Do)", "Dung Joystick + Camera + nut UP/DN ben phai",
@@ -2157,6 +2569,7 @@ addActionCard(pMove, "Di Chuyen Toi Waypoint", "Bay/chay toi Waypoint da chon", 
         Config.fly = false
         flyPad.Visible = false
         State.goBossPadActive = false
+        State.goShopActive = false
     end
 end, 6)
 
@@ -2206,6 +2619,7 @@ local function cleanup()
     Config.espMaterials = false
     State.goFieldActive = false
     State.goBossPadActive = false
+    State.goShopActive = false
     State.combatLogging = false
 
     local char, root, hum = getCharRootHum()
@@ -2265,7 +2679,7 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if State.unloaded then return end
     if Config.fly then
         stepManualFly(dt)
-    elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive then
+    elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive then
         stepSafeFarm(dt)
     elseif Config.moveSpeedIdx > 1 then
         stepSafeMoveSpeed(dt)
@@ -2298,6 +2712,11 @@ task.spawn(function()
         infoSummarySub.Text = string.format("Bypass: %s (%d fn / %d tbl | Kick:%s)", State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
         infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai gan: %d | Boss: %d", lv, exp, hpTxt, mobCount, bossCount)
         bossDumpSub.Text = string.format("F1 Fierce Bull (1519,-2421) | Live Boss: %d | Can Lv.%d", bossCount, Config.bossMinLevel)
+        if State.shopSummarySub then
+            local selShop = State.shopTargets[State.shopIdx]
+            local sDist = (selShop and root) and string.format("%.0fm", (selShop.pos - root.Position).Magnitude) or "--"
+            State.shopSummarySub.Text = selShop and string.format("Tim thay: %d | Chon: %s (%s)", #State.shopTargets, selShop.name, sDist) or string.format("Tim thay: %d (Bam Quet Lai khi vao thanh)", #State.shopTargets)
+        end
 
         if Config.espMaterials and next(State.matEntries) == nil then
             refreshMaterialEsp()
@@ -2310,6 +2729,8 @@ switchTab("Farm")
 bindWorkspaceMobWatchers()
 task.spawn(function()
     runSafeAdonisBypass()
+    scanShopNPCs()
+    for _, r in ipairs(State.uiRefreshers) do pcall(r) end
     refreshAllMobEsp()
     notify("monica", "San sang! AC Bypass OK. Nut M hoac (-) de An/Hien menu.", 3.2)
 end)
