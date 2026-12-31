@@ -1,10 +1,9 @@
 --[[
-    monica | SBO:R Safe Hub v2.0
+    monica | SBO:R Safe Hub v2.1
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
-    - Fluent Dark UI ("monica") with floating Hide/Show pill + [X] full unload button + toast notifications
-    - Auto Farm styles: Behind (backstab) & Underground (submerged beneath mob feet with safe auto-surface)
+    - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
+    - Auto Farm styles: Behind (backstab) & Underground (supine lying-on-back aiming sword up at mob)
     - Safe Move Speed assist (MoveDirection CFrame assist; never touches Humanoid.WalkSpeed)
-    - Client Attack Speed selector (1x / 1.5x / 2x / 3x swing cadence + animation speed; server caps still apply)
     - Boss Scanner & Auto Boss by Player Level (Floor 1 Fierce Bulbous Bull pad + IsBoss detection)
     - Real Mob Name & Level resolver via Camera.HBGuis / Config + Zero-Lag ESP + Fly + Safe Noclip
 ]]
@@ -62,12 +61,6 @@ local MOVE_SPEED_PRESETS = {
     { label = "2.3x (+24)", extra = 24 },
     { label = "3.0x (+34)", extra = 34 },
 }
-local ATK_SPEED_PRESETS = {
-    { label = "1x (0.40s)", mult = 1.0, delayMin = 0.34, delayMax = 0.48 },
-    { label = "1.5x (0.25s)", mult = 1.5, delayMin = 0.22, delayMax = 0.29 },
-    { label = "2x (0.16s)", mult = 2.0, delayMin = 0.14, delayMax = 0.19 },
-    { label = "3x (0.09s)", mult = 3.0, delayMin = 0.08, delayMax = 0.11 },
-}
 local FIELD_SEARCH_ORDER = { 3, 4, 5, 6, 7, 8, 9, 10, 1, 2 }
 
 -- Known Boss data verified from Floor 1 dump (Map.Quest Props.README & InteractEffects)
@@ -108,11 +101,10 @@ local Config = {
     autoFarm = false,
     moveMode = "FlyNoclip",   -- "FlyNoclip" | "Walk"
     hitPosMode = "Behind",    -- "Behind" | "Underground"
-    underDepth = 5.5,
+    underDepth = 5.0,
     standOffset = 4.5,
     farmRange = 3000,
     attackRange = 9.0,
-    atkSpeedIdx = 1,          -- 1=1x, 2=1.5x, 3=2x, 4=3x
     autoSkill = true,
     autoRetreat = true,
     retreatHpPct = 0.28,
@@ -143,6 +135,7 @@ local State = {
     autoSearchIdx = 1,
     wasNoclip = false,
     wasSubmerged = false,
+    activeSupineCF = nil,
     flyUpHeld = false,
     flyDownHeld = false,
     statusMsg = "Bypassing Adonis...",
@@ -641,25 +634,32 @@ local function restoreCollision(char)
 end
 
 local function surfaceAboveGround(char, root)
-    if not char or not root then return end
+    State.activeSupineCF = nil
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.AutoRotate = true end
+    if not root then
+        State.wasSubmerged = false
+        return
+    end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { char }
     local hit = workspace:Raycast(root.Position + Vector3.new(0, 24, 0), Vector3.new(0, -40, 0), params)
     root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
     if hit then
         local safeY = hit.Position.Y + 3.8
-        if root.Position.Y < safeY - 0.5 then
-            root.CFrame = CFrame.new(root.Position.X, safeY, root.Position.Z) * (root.CFrame - root.CFrame.Position)
-        end
+        local targetY = (root.Position.Y < safeY - 0.5) and safeY or root.Position.Y
+        root.CFrame = CFrame.new(root.Position.X, targetY, root.Position.Z)
     else
-        root.CFrame = root.CFrame + Vector3.new(0, Config.underDepth + 2.0, 0)
+        root.CFrame = CFrame.new(root.Position.X, root.Position.Y + Config.underDepth + 2.0, root.Position.Z)
     end
     State.wasSubmerged = false
 end
 
 -- =========================================================================
--- 4. SAFE COMBAT, CLIENT ATTACK SPEED & SKILLS
+-- 4. SAFE COMBAT & SKILLS
 -- =========================================================================
 local function findGuiButton(names)
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -728,38 +728,7 @@ local function triggerGuiButton(btn)
     return fired
 end
 
-local function applyClientAttackSpeedBoost(hum)
-    local preset = ATK_SPEED_PRESETS[Config.atkSpeedIdx] or ATK_SPEED_PRESETS[1]
-    if preset.mult <= 1.0 then return end
-    if hum then
-        local animator = hum:FindFirstChildOfClass("Animator")
-        if animator then
-            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-                if track.Priority == Enum.AnimationPriority.Action
-                    or track.Priority == Enum.AnimationPriority.Action2
-                    or track.Priority == Enum.AnimationPriority.Action3
-                    or track.Priority == Enum.AnimationPriority.Action4 then
-                    if track.Speed < preset.mult then
-                        pcall(function() track:AdjustSpeed(preset.mult) end)
-                    end
-                end
-            end
-        end
-    end
-    -- Clear client-side post-motion lock if set (never hook remotes)
-    local pmu = LocalPlayer:GetAttribute("PostMotionUntil")
-    if type(pmu) == "number" and pmu > 0 then
-        pcall(function() LocalPlayer:SetAttribute("PostMotionUntil", 0) end)
-    end
-end
-
-local function nextAttackInterval()
-    local preset = ATK_SPEED_PRESETS[Config.atkSpeedIdx] or ATK_SPEED_PRESETS[1]
-    return preset.delayMin + math.random() * (preset.delayMax - preset.delayMin)
-end
-
 local function triggerRealAttack(hum)
-    applyClientAttackSpeedBoost(hum)
     local atkBtn = findGuiButton({ "MobileAttackButton" })
     if triggerGuiButton(atkBtn) then
         return true
@@ -1005,6 +974,7 @@ end
 local function stepSafeFarm(dt)
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then
+        State.activeSupineCF = nil
         State.currentTarget = nil
         return
     end
@@ -1012,6 +982,8 @@ local function stepSafeFarm(dt)
 
     -- Manual "Fly to Fierce Bull Boss Pad" runner
     if State.goBossPadActive then
+        State.activeSupineCF = nil
+        hum.AutoRotate = true
         local targetPos = KNOWN_BOSSES[1].padPos
         local d = (targetPos - root.Position).Magnitude
         if d <= 14 then
@@ -1028,6 +1000,8 @@ local function stepSafeFarm(dt)
 
     -- Manual "To WP" runner
     if State.goFieldActive then
+        State.activeSupineCF = nil
+        hum.AutoRotate = true
         local wpPart = getWaypointPart(Config.waypointIdx)
         if wpPart then
             local targetPos = wpPart.Position + Vector3.new(0, 4, 0)
@@ -1058,6 +1032,8 @@ local function stepSafeFarm(dt)
             State.retreating = false
         end
         if State.retreating then
+            State.activeSupineCF = nil
+            hum.AutoRotate = true
             local mRoot = State.currentTarget and getMobRootAndHum(State.currentTarget)
             local safePos = root.Position + Vector3.new(0, 20, 0)
             if mRoot and Config.moveMode == "Walk" then
@@ -1080,6 +1056,8 @@ local function stepSafeFarm(dt)
         local now = os.clock()
         if (now - State.lastBossPadTry > 45) and (root.Position - KNOWN_BOSSES[1].padPos).Magnitude > 90 then
             State.lastBossPadTry = now
+            State.activeSupineCF = nil
+            hum.AutoRotate = true
             State.goBossPadActive = true
             notify("Auto Boss", "Lv." .. lv .. " du dieu kien! Dang bay check Boss F1...", 2.4)
             return
@@ -1087,6 +1065,7 @@ local function stepSafeFarm(dt)
     end
 
     if not mob then
+        State.activeSupineCF = nil
         if State.wasSubmerged then
             surfaceAboveGround(char, root)
         end
@@ -1114,6 +1093,7 @@ local function stepSafeFarm(dt)
 
     local mRoot, mHum = getMobRootAndHum(mob)
     if not mRoot or not mHum then
+        State.activeSupineCF = nil
         State.currentTarget = nil
         return
     end
@@ -1127,10 +1107,24 @@ local function stepSafeFarm(dt)
 
     local useCFramePos = (Config.moveMode == "FlyNoclip") or (Config.hitPosMode == "Underground")
     local standPos
+    local supineCF = nil
     if Config.hitPosMode == "Underground" then
-        standPos = Vector3.new(mobPos.X, mobPos.Y - Config.underDepth, mobPos.Z)
+        local horiz = Vector3.new(mRoot.CFrame.LookVector.X, 0, mRoot.CFrame.LookVector.Z)
+        if horiz.Magnitude < 0.05 then
+            horiz = flatDelta
+        end
+        if horiz.Magnitude < 0.05 then
+            horiz = Vector3.new(0, 0, -1)
+        else
+            horiz = horiz.Unit
+        end
+        -- Lie supine directly underneath mob, slightly offset so CFrame.lookAt pitches ~83 deg UP (chest & sword aim at mob)
+        standPos = Vector3.new(mobPos.X, mobPos.Y - Config.underDepth, mobPos.Z) - horiz * 0.65
+        supineCF = CFrame.lookAt(standPos, mobPos, Vector3.new(0, 1, 0))
         State.wasSubmerged = true
     else
+        State.activeSupineCF = nil
+        hum.AutoRotate = true
         if State.wasSubmerged then
             surfaceAboveGround(char, root)
         end
@@ -1143,19 +1137,27 @@ local function stepSafeFarm(dt)
     local atkRangeEff = (Config.hitPosMode == "Underground") and math.max(Config.attackRange, Config.underDepth + 4.5) or Config.attackRange
 
     if distToMob > atkRangeEff or distToStand > 3.2 then
+        State.activeSupineCF = nil
         moveTowardsPoint(root, hum, standPos, mobPos, dt, useCFramePos)
         if distToMob <= atkRangeEff then
             local now = os.clock()
             if now - State.lastAttackTime >= State.nextAttackDelay then
                 State.lastAttackTime = now
-                State.nextAttackDelay = nextAttackInterval()
+                State.nextAttackDelay = 0.36 + math.random() * 0.14
                 triggerRealAttack(hum)
                 if Config.autoSkill then triggerSkillSafe() end
             end
         end
         State.statusMsg = string.format("%s %s (%.0fm)", meta.isBoss and "[BOSS]" or "->", meta.name, distToMob)
     else
-        if useCFramePos then
+        if Config.hitPosMode == "Underground" and supineCF then
+            hum.AutoRotate = false
+            State.activeSupineCF = supineCF
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            root.CFrame = supineCF
+        elseif useCFramePos then
+            State.activeSupineCF = nil
             root.AssemblyLinearVelocity = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
             local flatAim = Vector3.new(mobPos.X, standPos.Y, mobPos.Z)
@@ -1165,6 +1167,7 @@ local function stepSafeFarm(dt)
                 root.CFrame = CFrame.new(standPos) * (root.CFrame - root.CFrame.Position)
             end
         else
+            State.activeSupineCF = nil
             if flatDelta.Magnitude > 0.2 then
                 root.CFrame = CFrame.lookAt(myPos, Vector3.new(mobPos.X, myPos.Y, mobPos.Z))
             end
@@ -1174,7 +1177,7 @@ local function stepSafeFarm(dt)
         local now = os.clock()
         if now - State.lastAttackTime >= State.nextAttackDelay then
             State.lastAttackTime = now
-            State.nextAttackDelay = nextAttackInterval()
+            State.nextAttackDelay = 0.36 + math.random() * 0.14
             triggerRealAttack(hum)
             if Config.autoSkill then triggerSkillSafe() end
         end
@@ -1472,7 +1475,7 @@ brandTitle.Parent = header
 
 local brandSub = Instance.new("TextLabel")
 brandSub.Position = UDim2.new(0, 42, 0, 20)
-brandSub.Size = UDim2.new(1, -135, 0, 15)
+brandSub.Size = UDim2.new(1, -85, 0, 15)
 brandSub.BackgroundTransparency = 1
 brandSub.Font = Enum.Font.GothamMedium
 brandSub.TextSize = 10
@@ -1484,7 +1487,7 @@ brandSub.Parent = header
 -- Hide Button (-)
 local minBtn = Instance.new("TextButton")
 minBtn.Size = UDim2.fromOffset(26, 26)
-minBtn.Position = UDim2.new(1, -64, 0.5, -13)
+minBtn.Position = UDim2.new(1, -34, 0.5, -13)
 minBtn.BackgroundColor3 = C.bgCard
 minBtn.Font = Enum.Font.GothamBold
 minBtn.TextSize = 15
@@ -1493,19 +1496,6 @@ minBtn.Text = "-"
 minBtn.Parent = header
 addCorner(minBtn, 7)
 addStroke(minBtn, C.border, 1, 0.35)
-
--- Destroy/Delete Menu Button (X)
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.fromOffset(26, 26)
-closeBtn.Position = UDim2.new(1, -33, 0.5, -13)
-closeBtn.BackgroundColor3 = C.red
-closeBtn.BackgroundTransparency = 0.15
-closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 13
-closeBtn.TextColor3 = Color3.new(1, 1, 1)
-closeBtn.Text = "X"
-closeBtn.Parent = header
-addCorner(closeBtn, 7)
 
 -- Body: Left Sidebar + Right Content
 local sidebarW = 114
@@ -2010,14 +2000,15 @@ addToggleCard(pFarm, "Auto Farm Level", "Tu tim quai, ra khoi thanh va danh tu d
         notify("Auto Farm", v and ("Bat Farm (" .. Config.hitPosMode .. ")") or "Da tat Auto Farm", 2)
     end, 1)
 
-addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau (an toan) / Duoi dat (chui duoi chan)",
-    function() return Config.hitPosMode == "Underground" and "Duoi Dat" or "Dang Sau" end,
+addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem len",
+    function() return Config.hitPosMode == "Underground" and "Nam Ngua" or "Dang Sau" end,
     function()
         if Config.hitPosMode == "Behind" then
             Config.hitPosMode = "Underground"
-            notify("Kieu Danh", "Duoi Dat: se chui xuong duoi chan quai & bat Noclip!", 2.6)
+            notify("Kieu Danh", "Nam Ngua Duoi Dat: nup duoi chan quai & chem len!", 2.6)
         else
             Config.hitPosMode = "Behind"
+            State.activeSupineCF = nil
             if State.wasSubmerged then
                 local char, root = getCharRootHum()
                 surfaceAboveGround(char, root)
@@ -2026,35 +2017,28 @@ addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau (an toan) / Duoi dat (chui duoi 
         end
     end, 2, Color3.fromRGB(37, 99, 235))
 
-addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach chui duoi chan quai (4.0 - 8.5m)",
+addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.5 - 8.0m)",
     function() return string.format("%.1fm", Config.underDepth) end,
-    function() Config.underDepth = math.max(4.0, Config.underDepth - 0.5) end,
-    function() Config.underDepth = math.min(8.5, Config.underDepth + 0.5) end, 3)
-
-addCycleCard(pFarm, "Toc Danh (Client Test)", "Thu nhip 1x -> 2x -> 3x (tuy server cho phep)",
-    function() return ATK_SPEED_PRESETS[Config.atkSpeedIdx].label end,
-    function()
-        Config.atkSpeedIdx = (Config.atkSpeedIdx % #ATK_SPEED_PRESETS) + 1
-        notify("Toc Danh", "Da chon " .. ATK_SPEED_PRESETS[Config.atkSpeedIdx].label, 2)
-    end, 4, Color3.fromRGB(124, 58, 237))
+    function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
+    function() Config.underDepth = math.min(8.0, Config.underDepth + 0.5) end, 3)
 
 addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thuong",
     function() return Config.moveMode == "FlyNoclip" and "Fly+Noclip" or "Walk Thuong" end,
     function()
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
-    end, 5)
+    end, 4)
 
 addToggleCard(pFarm, "Auto Skill (F / G / T)", "Tu dung ky nang khi het hoi chieu",
     function() return Config.autoSkill end,
-    function(v) Config.autoSkill = v end, 6)
+    function(v) Config.autoSkill = v end, 5)
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
-    function(v) Config.autoRetreat = v end, 7)
+    function(v) Config.autoRetreat = v end, 6)
 
 -- Filter Box inside Farm
 do
-    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 8)
+    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 7)
     local box = Instance.new("TextBox")
     box.Size = UDim2.fromOffset(96, 26)
     box.Position = UDim2.new(1, -106, 0.5, -13)
@@ -2206,11 +2190,12 @@ addToggleCard(pEsp, "ESP Quang / Material", "Hien vi tri khoang san & nguyen lie
     end, 4)
 
 -- =========================================================================
--- 9. RUNTIME LOOPS, HIDE/SHOW & FULL CLEANUP (X)
+-- 9. RUNTIME LOOPS, HIDE/SHOW & INTERNAL RELOAD CLEANUP
 -- =========================================================================
 local function cleanup()
     if State.unloaded then return end
     State.unloaded = true
+    State.activeSupineCF = nil
     Config.autoFarm = false
     Config.autoBoss = false
     Config.fly = false
@@ -2223,7 +2208,8 @@ local function cleanup()
     State.goBossPadActive = false
     State.combatLogging = false
 
-    local char, root = getCharRootHum()
+    local char, root, hum = getCharRootHum()
+    if hum then hum.AutoRotate = true end
     if State.wasSubmerged then
         surfaceAboveGround(char, root)
     end
@@ -2249,14 +2235,17 @@ trackConn(minBtn.MouseButton1Click:Connect(function()
     floatStroke.Color = C.textSub
 end))
 
-trackConn(closeBtn.MouseButton1Click:Connect(cleanup))
-
--- Safe Noclip Step (Stepped)
+-- Safe Noclip & Supine Hold Step (Stepped)
 trackConn(RunService.Stepped:Connect(function()
     if State.unloaded then return end
+    local char, root = getCharRootHum()
+    if State.activeSupineCF and root and Config.autoFarm and Config.hitPosMode == "Underground" and not State.retreating then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = State.activeSupineCF
+    end
     local need = isNoclipNeeded()
     if need then
-        local char = LocalPlayer.Character
         if char then
             for _, p in ipairs(char:GetDescendants()) do
                 if p:IsA("BasePart") and p.CanCollide then
@@ -2267,7 +2256,7 @@ trackConn(RunService.Stepped:Connect(function()
         State.wasNoclip = true
     elseif State.wasNoclip then
         State.wasNoclip = false
-        restoreCollision(LocalPlayer.Character)
+        restoreCollision(char)
     end
 end))
 
@@ -2322,5 +2311,5 @@ bindWorkspaceMobWatchers()
 task.spawn(function()
     runSafeAdonisBypass()
     refreshAllMobEsp()
-    notify("monica", "San sang! AC Bypass OK. Nut M ben trai de An/Hien, X de xoa menu.", 3.2)
+    notify("monica", "San sang! AC Bypass OK. Nut M hoac (-) de An/Hien menu.", 3.2)
 end)
