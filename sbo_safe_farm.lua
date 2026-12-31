@@ -1,11 +1,10 @@
 --[[
-    SBO:R Safe Hub v1.0 (Zero-Lag & Priority Anti-Cheat Safe)
-    Target: Swordburst Online: Rebirth (Tutorial / Floor 1+ / GameId 1578260208)
-    Features:
-      1. Ultra-Targeted Adonis AC Bypass (patches only .Client.Core.Anti & .Client.Plugins.Anti_Cheat + detector tables + Kick guard; zero __namecall hook)
-      2. Zero-Lag Mob ESP (tracks Workspace.Mobs via ChildAdded/Removed, distance-culled, strips zero-width chars) + optional Materials ESP
-      3. Safe Legit-Style Auto Farm Level (Safe Walk MoveTo or bounded Safe Glide, real MobileAttackButton/VirtualUser combat with natural jitter, Auto Retreat)
-      4. Optional 10s Combat-Only Remote Capture (captures exact DamageMob/SwordConn args safely when user clicks it)
+    SBO:R Safe Hub v1.1 (Adonis Safe Bypass + Zero-Lag Mob ESP + Legit Auto Farm)
+    Fixes in v1.1:
+      - Removed GetService("VirtualInputManager") / GetService("VirtualUser") (Adonis checkServ detects them!)
+      - Hooks Client.Kill, Client.Disconnect, Anti.Detected & Detector tables directly without breaking Adonis tamper clock threads
+      - Clear status when in Safe Zone Town ("0 Mobs nearby - Leave Town or tap To Field") + Waypoint travel helper (W1..W8)
+      - Fires MobileAttackButton (MouseButton1Down/Click/Activated/InputBegan) + Tool:Activate() safely
 ]]
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -13,13 +12,12 @@ if type(env.__SBOR_SAFE_CLEANUP) == "function" then
     pcall(env.__SBOR_SAFE_CLEANUP)
 end
 
--- Services
+-- Services (NEVER call GetService on VirtualInputManager / VirtualUser — Adonis checkServ flags them!)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
-local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -46,7 +44,6 @@ local fn_newcclosure = ex("newcclosure") or function(f) return f end
 local fn_checkcaller = ex("checkcaller") or function() return false end
 local fn_iscclosure = ex("iscclosure")
 local fn_getinfo = ex("getinfo") or (debug and debug.getinfo) or nil
-local fn_getconstants = ex("getconstants") or (debug and debug.getconstants) or nil
 local fn_getconnections = ex("getconnections")
 local fn_firesignal = ex("firesignal")
 local fn_writefile = ex("writefile")
@@ -54,26 +51,23 @@ local fn_makefolder = ex("makefolder")
 local fn_isfolder = ex("isfolder")
 local MY_ENV = getfenv(1)
 
-local VirtualInputManager = nil
-pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
-
 -- Config & State
 local Config = {
     espMobs = true,
-    espHighlight = false, -- Keep off by default on mobile to keep GPU cool
+    espHighlight = false,
     espMaterials = false,
-    espMaxDist = 550,
+    espMaxDist = 900,
     autoFarm = false,
-    moveMode = "Walk", -- "Walk" (Humanoid:MoveTo, safest) | "Glide" (bounded velocity CFrame)
+    moveMode = "Walk", -- "Walk" (Humanoid:MoveTo) | "Glide" (bounded CFrame)
     glideSpeed = 26,
-    farmRange = 350,
+    farmRange = 2500,
     attackRange = 8.5,
-    standOffset = 5.5,
+    standOffset = 5.0,
     autoSkill = true,
     autoRetreat = true,
     retreatHpPct = 0.28,
     resumeHpPct = 0.70,
-    targetFilter = "", -- Empty = nearest alive mob
+    targetFilter = "",
 }
 
 local State = {
@@ -86,10 +80,13 @@ local State = {
     oldKick = nil,
     retreating = false,
     currentTarget = nil,
-    statusMsg = "Initializing AC Bypass...",
+    goFieldActive = false,
+    waypointIdx = 1,
+    statusMsg = "Bypassing Adonis...",
     connections = {},
-    espEntries = {},   -- [Model] = { bb, nameLbl, hpLbl, distLbl, hl, mobRoot, hum }
-    matEntries = {},   -- [Instance] = BillboardGui
+    espEntries = {},
+    matEntries = {},
+    lastFarmTick = 0,
     lastAttackTime = 0,
     nextAttackDelay = 0.40,
     lastSkillTime = 0,
@@ -119,7 +116,6 @@ end
 
 local function cleanMobName(rawName)
     if type(rawName) ~= "string" then return "Mob" end
-    -- Strip invisible zero-width spaces / control chars the game inserts in Mob names
     local s = rawName:gsub("\226\128[\139-\143]", ""):gsub("[%c]", "")
     s = s:match("^%s*(.-)%s*$") or rawName
     return (#s > 0) and s or rawName
@@ -142,13 +138,15 @@ local function getPlayerLevelExp()
 end
 
 -- =========================================================================
--- 1. ULTRA-TARGETED ADONIS ANTI-CHEAT BYPASS (Zero-Lag, High Safety)
+-- 1. SURGICAL ADONIS BYPASS (Hooks Anti.Detected, Client.Kill, Client.Disconnect, Detectors)
+--    Leaves Adonis tamper clock threads & LogService/ScriptContext connections intact!
 -- =========================================================================
 local function runSafeAdonisBypass()
     local patched, tablesPatched = 0, 0
     local mySrc = fn_getinfo and safeCall(function() return fn_getinfo(function() end).short_src end) or nil
 
     local function isSelfOrCore(fn)
+        if type(fn) ~= "function" then return true end
         if safeCall(getfenv, fn) == MY_ENV then return true end
         if fn_getinfo then
             local ok, info = pcall(fn_getinfo, fn)
@@ -169,54 +167,29 @@ local function runSafeAdonisBypass()
         return false
     end
 
-    local function isStrictAdonisAntiFn(fn)
-        if type(fn) ~= "function" then return false end
+    local hookedFns = {}
+    local function hookNoop(fn, retVal)
+        if type(fn) ~= "function" or hookedFns[fn] or isSelfOrCore(fn) then return false end
         if fn_iscclosure and safeCall(fn_iscclosure, fn) then return false end
-        if isSelfOrCore(fn) then return false end
-        local src = ""
-        if fn_getinfo then
-            local okI, info = pcall(fn_getinfo, fn)
-            if okI and info and info.short_src then
-                src = tostring(info.short_src)
-            end
-        end
-        -- Strictly target Adonis Anti / Anti_Cheat modules (never touch Remote/UI/Functions/Game code)
-        local inAntiModule = (src == ".Client.Core.Anti")
-            or string.find(src, "Anti_Cheat", 1, true) ~= nil
-        if not inAntiModule then
-            return false
-        end
-        -- Within .Client.Core.Anti, only neutralize detection / kick / kill functions
-        if not fn_getconstants then return false end
-        local okC, consts = pcall(fn_getconstants, fn)
-        if not okC or type(consts) ~= "table" then return false end
-        for _, c in pairs(consts) do
-            if type(c) == "string" and #c < 90 then
-                local low = string.lower(c)
-                if string.find(low, "detected", 1, true)
-                    or string.find(low, "detector", 1, true)
-                    or string.find(low, "anti kick", 1, true)
-                    or string.find(low, "tamper protection", 1, true)
-                    or string.find(low, "namecallinstance", 1, true)
-                    or string.find(low, "indexinstance", 1, true)
-                    or string.find(low, "adonis_0x", 1, true)
-                    or string.find(low, "exploiting", 1, true)
-                    or string.find(low, "noclipping", 1, true)
-                    or string.find(low, "humanoid tampering", 1, true) then
-                    return true
-                end
+        hookedFns[fn] = true
+        if fn_hookfunction then
+            local okH = pcall(fn_hookfunction, fn, fn_newcclosure(function() return retVal end))
+            if okH then
+                patched += 1
+                return true
             end
         end
         return false
     end
 
-    -- Hook LocalPlayer.Kick first so client-side kick attempts are silently ignored
+    -- 1) Guard LocalPlayer.Kick from client scripts
     if fn_hookfunction and not State.kickHooked then
-        local okK, oldK = pcall(fn_hookfunction, LocalPlayer.Kick, fn_newcclosure(function(self, ...)
+        local okK, oldK = pcall(fn_hookfunction, LocalPlayer.Kick, fn_newcclosure(function(self, reason, ...)
             if not fn_checkcaller() and self == LocalPlayer then
+                State.statusMsg = "Blocked Kick: " .. tostring(reason or "?")
                 return
             end
-            return State.oldKick(self, ...)
+            return State.oldKick(self, reason, ...)
         end))
         if okK and typeof(oldK) == "function" then
             State.oldKick = oldK
@@ -224,17 +197,16 @@ local function runSafeAdonisBypass()
         end
     end
 
-    -- Single fine-yielded GC scan targeting ONLY Adonis detector tables & Anti functions
+    -- 2) Single fine-yielded GC scan targeting ONLY Adonis tables (Anti, Client, Detectors)
     if fn_getgc then
         local ok, objects = pcall(fn_getgc, true)
         if ok and type(objects) == "table" then
-            local detectorKeys = { "namecallInstance", "indexInstance", "newindexInstance", "rawmetamethod", "Detected", "RLocked" }
-            local hookedFns = {}
+            local detectorKeys = { "namecallInstance", "indexInstance", "newindexInstance", "rawmetamethod", "RLocked" }
             for i, obj in ipairs(objects) do
-                if i % 220 == 0 then task.wait() end
+                if i % 200 == 0 then task.wait() end
                 if State.unloaded then return end
-                local ot = type(obj)
-                if ot == "table" then
+                if type(obj) == "table" then
+                    -- A. Adonis Detector table (namecallInstance / indexInstance / etc.)
                     local hits = 0
                     for _, dk in ipairs(detectorKeys) do
                         if rawget(obj, dk) ~= nil then hits += 1 end
@@ -242,29 +214,36 @@ local function runSafeAdonisBypass()
                     if rawget(obj, "namecallInstance") ~= nil or hits >= 2 then
                         tablesPatched += 1
                         for k, v in pairs(obj) do
-                            if type(v) == "function" and not isSelfOrCore(v) then
-                                if not hookedFns[v] and fn_hookfunction and not (fn_iscclosure and safeCall(fn_iscclosure, v)) then
-                                    hookedFns[v] = true
-                                    local okH = pcall(fn_hookfunction, v, fn_newcclosure(function() return false end))
-                                    if okH then patched += 1 end
-                                end
+                            if type(v) == "function" then
+                                hookNoop(v, false)
                                 pcall(rawset, obj, k, function() return false end)
                             end
                         end
-                    elseif type(rawget(obj, "Detected")) == "function" and type(rawget(obj, "AddDetector")) == "function" then
-                        -- Adonis Anti table itself: hook Anti.Detected cleanly without breaking Anti.Detectors table check
-                        local detFn = rawget(obj, "Detected")
-                        if not hookedFns[detFn] and not isSelfOrCore(detFn) and fn_hookfunction then
-                            hookedFns[detFn] = true
-                            local okH = pcall(fn_hookfunction, detFn, fn_newcclosure(function() return true end))
-                            if okH then patched += 1 end
+                    end
+
+                    -- B. Adonis Anti module table (Detected + AddDetector + Detectors)
+                    if type(rawget(obj, "Detected")) == "function" and type(rawget(obj, "AddDetector")) == "function" then
+                        tablesPatched += 1
+                        hookNoop(rawget(obj, "Detected"), true)
+                        local dets = rawget(obj, "Detectors")
+                        if type(dets) == "table" then
+                            for dk, dv in pairs(dets) do
+                                if type(dv) == "function" and dk ~= "AntiCoreGui" then
+                                    hookNoop(dv, false)
+                                end
+                            end
                         end
                     end
-                elseif ot == "function" and not hookedFns[obj] and isStrictAdonisAntiFn(obj) then
-                    hookedFns[obj] = true
-                    if fn_hookfunction then
-                        local okH = pcall(fn_hookfunction, obj, fn_newcclosure(function() return false end))
-                        if okH then patched += 1 end
+
+                    -- C. Adonis Client table (Kill + Disconnect + Anti + Core)
+                    if type(rawget(obj, "Kill")) == "function" and type(rawget(obj, "Disconnect")) == "function" and type(rawget(obj, "Anti")) == "table" then
+                        tablesPatched += 1
+                        hookNoop(rawget(obj, "Kill"), nil)
+                        hookNoop(rawget(obj, "Disconnect"), nil)
+                        local antiTbl = rawget(obj, "Anti")
+                        if type(antiTbl) == "table" and type(rawget(antiTbl, "Detected")) == "function" then
+                            hookNoop(rawget(antiTbl, "Detected"), true)
+                        end
                     end
                 end
             end
@@ -274,18 +253,18 @@ local function runSafeAdonisBypass()
     State.acBypassed = true
     State.acPatchedCount = patched
     State.acDetectorTables = tablesPatched
-    State.statusMsg = string.format("AC Safe (%df / %dt | Kick:%s)", patched, tablesPatched, State.kickHooked and "Guard" or "No")
+    State.statusMsg = string.format("AC Ready (%d fn / %d tbl | Kick:%s)", patched, tablesPatched, State.kickHooked and "Guard" or "No")
 end
 
--- Safe Anti-AFK (never disconnects LocalPlayer.Idled because Adonis checks Idled tampering)
+-- Safe Anti-AFK (no VirtualUser service creation; just micro-jump every 12 mins if farming)
 local function pulseAntiAfk()
     local now = os.clock()
-    if now - State.lastAfkPulse < 600 then return end
+    if now - State.lastAfkPulse < 720 then return end
     State.lastAfkPulse = now
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton2(Vector2.new(0, 0))
-    end)
+    local _, _, hum = getCharRootHum()
+    if hum and hum.Health > 0 then
+        hum.Jump = true
+    end
 end
 
 -- =========================================================================
@@ -299,6 +278,13 @@ local function destroyMobEsp(model)
     State.espEntries[model] = nil
 end
 
+local function getMobRootAndHum(model)
+    if not model or not model.Parent then return nil, nil end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+    return root, hum
+end
+
 local function isMobAliveModel(inst)
     if not inst or not inst:IsA("Model") or not inst.Parent then return false end
     local hum = inst:FindFirstChildOfClass("Humanoid")
@@ -307,23 +293,15 @@ local function isMobAliveModel(inst)
     return root ~= nil
 end
 
-local function getMobRootAndHum(model)
-    if not model or not model.Parent then return nil, nil end
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
-    return root, hum
-end
-
 local function attachMobEsp(model)
     if State.unloaded or not Config.espMobs or State.espEntries[model] then return end
-    if not model or not model:IsA("Model") then return end
     local root, hum = getMobRootAndHum(model)
     if not root or not hum or hum.Health <= 0 then return end
 
     local bb = Instance.new("BillboardGui")
     bb.Name = "SBOR_MobESP"
     bb.Adornee = root
-    bb.Size = UDim2.new(0, 140, 0, 38)
+    bb.Size = UDim2.new(0, 145, 0, 38)
     bb.StudsOffset = Vector3.new(0, 4.2, 0)
     bb.AlwaysOnTop = true
     bb.MaxDistance = Config.espMaxDist
@@ -363,7 +341,7 @@ local function attachMobEsp(model)
         hl.OutlineColor = Color3.fromRGB(255, 210, 100)
         hl.OutlineTransparency = 0.15
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Parent = uiParent
+        hl.Parent = model -- Keep Highlight inside target model (much safer on mobile)
     end
 
     State.espEntries[model] = {
@@ -377,9 +355,7 @@ local function attachMobEsp(model)
 end
 
 local function refreshAllMobEsp()
-    for m in pairs(State.espEntries) do
-        destroyMobEsp(m)
-    end
+    for m in pairs(State.espEntries) do destroyMobEsp(m) end
     if not Config.espMobs then return end
     local mobsFolder = workspace:FindFirstChild("Mobs")
     if mobsFolder then
@@ -428,8 +404,10 @@ local function refreshMaterialEsp()
 end
 
 local function bindWorkspaceMobWatchers()
+    local watched = setmetatable({}, { __mode = "k" })
     local function watchFolder(folder)
-        if not folder then return end
+        if not folder or watched[folder] then return end
+        watched[folder] = true
         trackConn(folder.ChildAdded:Connect(function(child)
             if State.unloaded or not Config.espMobs then return end
             task.delay(0.15, function()
@@ -455,7 +433,6 @@ local function bindWorkspaceMobWatchers()
     end))
 end
 
--- Periodic lightweight ESP label updater (runs at ~4 Hz instead of RenderStepped -> zero heat)
 local function updateEspLabels()
     if not Config.espMobs then return end
     local _, playerRoot = getCharRootHum()
@@ -481,7 +458,7 @@ local function updateEspLabels()
 end
 
 -- =========================================================================
--- 3. SAFE LEGIT-STYLE AUTO FARM LEVEL (Real Input + Safe Movement)
+-- 3. SAFE LEGIT-STYLE AUTO FARM + WAYPOINT FIELD RUNNER
 -- =========================================================================
 local function findGuiButton(names)
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -505,27 +482,41 @@ end
 
 local function triggerGuiButton(btn)
     if not btn or not btn.Visible then return false end
-    if fn_firesignal then
-        local ok1 = pcall(fn_firesignal, btn.MouseButton1Down)
-        local ok2 = pcall(fn_firesignal, btn.MouseButton1Click)
-        local ok3 = pcall(fn_firesignal, btn.Activated)
-        if ok1 or ok2 or ok3 then return true end
-    end
     local fired = false
+    if fn_firesignal then
+        for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "MouseButton1Up" }) do
+            local okS, sig = pcall(function() return btn[sigName] end)
+            if okS and sig then
+                if pcall(fn_firesignal, sig) then fired = true end
+            end
+        end
+        if fired then return true end
+    end
     if fn_getconnections then
-        for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click" }) do
+        for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "InputBegan" }) do
             local okSig, sig = pcall(function() return btn[sigName] end)
             if okSig and sig then
                 local okC, conns = pcall(fn_getconnections, sig)
                 if okC and type(conns) == "table" then
                     for _, conn in ipairs(conns) do
                         if conn.Enabled then
-                            if type(conn.Fire) == "function" then
-                                task.spawn(pcall, conn.Fire, conn)
-                                fired = true
-                            elseif conn.Function then
-                                task.spawn(pcall, conn.Function)
-                                fired = true
+                            if sigName == "InputBegan" then
+                                local fakeInput = { UserInputType = Enum.UserInputType.Touch, UserInputState = Enum.UserInputState.Begin, Position = Vector3.zero }
+                                if type(conn.Fire) == "function" then
+                                    task.spawn(pcall, conn.Fire, conn, fakeInput, false)
+                                    fired = true
+                                elseif conn.Function then
+                                    task.spawn(pcall, conn.Function, fakeInput, false)
+                                    fired = true
+                                end
+                            else
+                                if type(conn.Fire) == "function" then
+                                    task.spawn(pcall, conn.Fire, conn)
+                                    fired = true
+                                elseif conn.Function then
+                                    task.spawn(pcall, conn.Function)
+                                    fired = true
+                                end
                             end
                         end
                     end
@@ -549,23 +540,10 @@ local function triggerRealAttack()
             return true
         end
     end
-    if VirtualInputManager then
-        pcall(function()
-            local cam = workspace.CurrentCamera
-            local vx = cam and (cam.ViewportSize.X * 0.5) or 400
-            local vy = cam and (cam.ViewportSize.Y * 0.5) or 300
-            VirtualInputManager:SendMouseButtonEvent(vx, vy, 0, true, game, 1)
-            task.delay(0.05, function()
-                VirtualInputManager:SendMouseButtonEvent(vx, vy, 0, false, game, 1)
-            end)
-        end)
+    if type(mouse1click) == "function" then
+        pcall(mouse1click)
         return true
     end
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:Button1Down(Vector2.new(0, 0))
-        task.delay(0.05, function() VirtualUser:Button1Up(Vector2.new(0, 0)) end)
-    end)
     return false
 end
 
@@ -573,7 +551,6 @@ local function ensureWeaponDrawn(char)
     local now = os.clock()
     if now - State.lastWeaponCheck < 2.5 then return end
     State.lastWeaponCheck = now
-    -- If character does not visibly hold a weapon model/tool, tap MobileEquipButton
     local hasWeaponProp = char:FindFirstChild("Sword") or char:FindFirstChildOfClass("Tool")
     if not hasWeaponProp then
         for _, ch in ipairs(char:GetChildren()) do
@@ -607,11 +584,57 @@ local function triggerSkillSafe()
     end
 end
 
+local function moveTowardsPoint(root, hum, targetPos, facePos, dt)
+    local myPos = root.Position
+    if Config.moveMode == "Walk" then
+        if os.clock() - State.lastMoveTime >= 0.25 then
+            State.lastMoveTime = os.clock()
+            hum:MoveTo(targetPos)
+        end
+        if os.clock() - State.lastJumpCheck >= 0.6 then
+            State.lastJumpCheck = os.clock()
+            if State.lastPos and (myPos - State.lastPos).Magnitude < 1.2 then
+                if State.stuckSince == 0 then
+                    State.stuckSince = os.clock()
+                elseif os.clock() - State.stuckSince >= 1.2 then
+                    hum.Jump = true
+                    State.stuckSince = os.clock()
+                end
+            else
+                State.stuckSince = 0
+            end
+            State.lastPos = myPos
+        end
+    else
+        local delta = targetPos - myPos
+        local stepDist = math.min(delta.Magnitude, Config.glideSpeed * math.min(dt, 0.08))
+        if delta.Magnitude > 0.2 then
+            local nextPos = myPos + delta.Unit * stepDist
+            root.AssemblyLinearVelocity = Vector3.zero
+            local lookAtPos = facePos or targetPos
+            root.CFrame = CFrame.lookAt(nextPos, Vector3.new(lookAtPos.X, nextPos.Y, lookAtPos.Z))
+        end
+    end
+end
+
+local function getWaypointPart(idx)
+    local wpFolder = workspace:FindFirstChild("WaypointsTeleports")
+    if wpFolder then
+        local part = wpFolder:FindFirstChild("W" .. tostring(idx))
+        if part and part:IsA("BasePart") then return part end
+    end
+    local wps = workspace:FindFirstChild("Waypoints")
+    local wpModel = wps and wps:FindFirstChild(tostring(idx))
+    if wpModel then
+        return wpModel:FindFirstChild("SpawnLocation") or wpModel:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
 local function findBestMob(playerPos)
     local mobsFolder = workspace:FindFirstChild("Mobs")
     if not mobsFolder then return nil end
 
-    -- Keep current target if still alive and in farm range
     if State.currentTarget and isMobAliveModel(State.currentTarget) then
         local tRoot = getMobRootAndHum(State.currentTarget)
         if tRoot and (tRoot.Position - playerPos).Magnitude <= Config.farmRange * 1.25 then
@@ -641,7 +664,7 @@ local function findBestMob(playerPos)
 end
 
 local function stepSafeFarm(dt)
-    if State.unloaded or not Config.autoFarm then return end
+    if State.unloaded or (not Config.autoFarm and not State.goFieldActive) then return end
     pulseAntiAfk()
 
     local char, root, hum = getCharRootHum()
@@ -650,7 +673,26 @@ local function stepSafeFarm(dt)
         return
     end
 
-    -- Auto Retreat / Heal protection
+    -- Optional "To Field (W1)" runner
+    if State.goFieldActive then
+        local wpPart = getWaypointPart(State.waypointIdx)
+        if wpPart then
+            local d = (wpPart.Position - root.Position).Magnitude
+            if d <= 14 then
+                State.goFieldActive = false
+                hum:MoveTo(root.Position)
+                State.statusMsg = "Arrived W" .. tostring(State.waypointIdx) .. "!"
+            else
+                moveTowardsPoint(root, hum, wpPart.Position, nil, dt)
+                State.statusMsg = string.format("Heading to W%d (%.0fm)", State.waypointIdx, d)
+            end
+        else
+            State.goFieldActive = false
+            State.statusMsg = "Waypoint W" .. tostring(State.waypointIdx) .. " not loaded yet"
+        end
+        return
+    end
+
     if Config.autoRetreat then
         local hpPct = hum.Health / math.max(1, hum.MaxHealth)
         if not State.retreating and hpPct <= Config.retreatHpPct then
@@ -661,10 +703,9 @@ local function stepSafeFarm(dt)
             State.retreating = false
         end
         if State.retreating then
-            local target = State.currentTarget
-            local mRoot = target and getMobRootAndHum(target)
+            local mRoot = State.currentTarget and getMobRootAndHum(State.currentTarget)
             if mRoot then
-                local away = (root.Position - mRoot.Position)
+                local away = root.Position - mRoot.Position
                 local flat = Vector3.new(away.X, 0, away.Z)
                 local dir = (flat.Magnitude > 0.5) and flat.Unit or Vector3.new(1, 0, 0)
                 hum:MoveTo(root.Position + dir * 24)
@@ -676,7 +717,7 @@ local function stepSafeFarm(dt)
 
     local mob = findBestMob(root.Position)
     if not mob then
-        State.statusMsg = "Searching Mobs in range..."
+        State.statusMsg = "0 Mobs nearby (Leave Town / Tap To W1)"
         return
     end
 
@@ -693,44 +734,13 @@ local function stepSafeFarm(dt)
     local flatDelta = Vector3.new(mobPos.X - myPos.X, 0, mobPos.Z - myPos.Z)
     local dist = (mobPos - myPos).Magnitude
 
-    -- Compute safe stand spot behind/near mob
     local standPos = mobPos - mRoot.CFrame.LookVector * Config.standOffset
     standPos = Vector3.new(standPos.X, mobPos.Y, standPos.Z)
 
     if dist > Config.attackRange then
-        if Config.moveMode == "Walk" then
-            if os.clock() - State.lastMoveTime >= 0.25 then
-                State.lastMoveTime = os.clock()
-                hum:MoveTo(standPos)
-            end
-            -- Auto jump over obstacles if stuck > 1.2s
-            if os.clock() - State.lastJumpCheck >= 0.6 then
-                State.lastJumpCheck = os.clock()
-                if State.lastPos and (myPos - State.lastPos).Magnitude < 1.2 then
-                    if State.stuckSince == 0 then
-                        State.stuckSince = os.clock()
-                    elseif os.clock() - State.stuckSince >= 1.2 then
-                        hum.Jump = true
-                        State.stuckSince = os.clock()
-                    end
-                else
-                    State.stuckSince = 0
-                end
-                State.lastPos = myPos
-            end
-        else
-            -- Safe Glide: bounded speed CFrame step (never exceeds Config.glideSpeed studs/s)
-            local toStand = standPos - myPos
-            local stepDist = math.min(toStand.Magnitude, Config.glideSpeed * math.min(dt, 0.05))
-            if toStand.Magnitude > 0.2 then
-                local nextPos = myPos + toStand.Unit * stepDist
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = CFrame.lookAt(nextPos, Vector3.new(mobPos.X, nextPos.Y, mobPos.Z))
-            end
-        end
-        State.statusMsg = string.format("Moving -> %s (%.0fm)", cleanMobName(mob.Name), dist)
+        moveTowardsPoint(root, hum, standPos, mobPos, dt)
+        State.statusMsg = string.format("-> %s (%.0fm)", cleanMobName(mob.Name), dist)
     else
-        -- In attack range: face target horizontally and attack with natural jitter
         if flatDelta.Magnitude > 0.2 then
             root.CFrame = CFrame.lookAt(myPos, Vector3.new(mobPos.X, myPos.Y, mobPos.Z))
         end
@@ -742,18 +752,18 @@ local function stepSafeFarm(dt)
         local now = os.clock()
         if now - State.lastAttackTime >= State.nextAttackDelay then
             State.lastAttackTime = now
-            State.nextAttackDelay = 0.34 + math.random() * 0.16 -- natural human-like jitter
+            State.nextAttackDelay = 0.34 + math.random() * 0.16
             triggerRealAttack()
             if Config.autoSkill then
                 triggerSkillSafe()
             end
         end
-        State.statusMsg = string.format("Fighting %s (%d/%d)", cleanMobName(mob.Name), math.floor(mHum.Health), math.floor(mHum.MaxHealth))
+        State.statusMsg = string.format("Hit %s (%d/%d)", cleanMobName(mob.Name), math.floor(mHum.Health), math.floor(mHum.MaxHealth))
     end
 end
 
 -- =========================================================================
--- 4. OPTIONAL 10s COMBAT-ONLY REMOTE LOGGER (Off by default, Zero-Lag)
+-- 4. OPTIONAL 10s COMBAT-ONLY REMOTE LOGGER
 -- =========================================================================
 local function fmtCombatArgs(packed)
     local out = {}
@@ -765,8 +775,7 @@ local function fmtCombatArgs(packed)
         elseif tv == "Vector3" or tv == "CFrame" then
             table.insert(out, tv .. "(" .. tostring(v) .. ")")
         elseif type(v) == "table" then
-            local parts = {}
-            local c = 0
+            local parts, c = {}, 0
             for k, val in pairs(v) do
                 c += 1
                 if c > 6 then break end
@@ -848,7 +857,7 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = uiParent
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 290, 0, 298)
+frame.Size = UDim2.new(0, 290, 0, 334)
 frame.Position = UDim2.new(0, 16, 0, 72)
 frame.BackgroundColor3 = Color3.fromRGB(19, 22, 30)
 frame.BorderSizePixel = 0
@@ -870,7 +879,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -68, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "SBO:R Safe Hub v1.0"
+titleLbl.Text = "SBO:R Safe Hub v1.1"
 titleLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 13
@@ -925,7 +934,7 @@ local filterBox = Instance.new("TextBox")
 filterBox.Size = UDim2.new(1, 0, 0, 28)
 filterBox.Position = UDim2.new(0, 0, 0, 50)
 filterBox.BackgroundColor3 = Color3.fromRGB(30, 36, 48)
-filterBox.PlaceholderText = "Mob Filter (empty = Nearest Mob, e.g. Boar)"
+filterBox.PlaceholderText = "Mob Filter (empty = Nearest, e.g. Boar)"
 filterBox.Text = ""
 filterBox.TextColor3 = Color3.fromRGB(235, 240, 250)
 filterBox.PlaceholderColor3 = Color3.fromRGB(125, 136, 156)
@@ -957,7 +966,9 @@ local skillBtn = makeBtn("Auto Skill: ON", 0, 158, 0.5, Color3.fromRGB(40, 138, 
 local retreatBtn = makeBtn("Safe Heal: ON", 0.5, 158, 0.5, Color3.fromRGB(40, 138, 92))
 local matEspBtn = makeBtn("ESP Mats: OFF", 0, 194, 0.5, Color3.fromRGB(64, 72, 90))
 local acReBtn = makeBtn("Re-Run AC Bypass", 0.5, 194, 0.5, Color3.fromRGB(42, 124, 96))
-local logBtn = makeBtn("Log Combat (10s) [Optional]", 0, 228, 1.0, Color3.fromRGB(52, 58, 76))
+local goFieldBtn = makeBtn("To Field (W1): OFF", 0, 230, 0.5, Color3.fromRGB(58, 86, 135))
+local nextWpBtn = makeBtn("Cycle WP: W1", 0.5, 230, 0.5, Color3.fromRGB(58, 72, 98))
+local logBtn = makeBtn("Log Combat (10s) [Optional]", 0, 266, 1.0, Color3.fromRGB(52, 58, 76))
 
 local function styleToggle(btn, onText, offText, val, onCol)
     btn.Text = val and onText or offText
@@ -991,7 +1002,7 @@ end
 trackConn(minBtn.MouseButton1Click:Connect(function()
     State.minimized = not State.minimized
     body.Visible = not State.minimized
-    frame.Size = State.minimized and UDim2.new(0, 210, 0, 32) or UDim2.new(0, 290, 0, 298)
+    frame.Size = State.minimized and UDim2.new(0, 210, 0, 32) or UDim2.new(0, 290, 0, 334)
     minBtn.Text = State.minimized and "+" or "-"
 end))
 
@@ -1002,13 +1013,14 @@ end))
 
 trackConn(farmBtn.MouseButton1Click:Connect(function()
     Config.autoFarm = not Config.autoFarm
+    if Config.autoFarm then State.goFieldActive = false end
     Config.targetFilter = filterBox.Text or ""
     State.currentTarget = nil
     State.retreating = false
     styleToggle(farmBtn, "Auto Farm: ON", "Auto Farm: OFF", Config.autoFarm, Color3.fromRGB(190, 122, 32))
+    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
     if not Config.autoFarm then
-        local _, _, hum = getCharRootHum()
-        local _, root = getCharRootHum()
+        local _, root, hum = getCharRootHum()
         if hum and root then hum:MoveTo(root.Position) end
         State.statusMsg = "Auto Farm stopped."
     end
@@ -1052,6 +1064,24 @@ trackConn(acReBtn.MouseButton1Click:Connect(function()
     task.spawn(runSafeAdonisBypass)
 end))
 
+trackConn(goFieldBtn.MouseButton1Click:Connect(function()
+    State.goFieldActive = not State.goFieldActive
+    if State.goFieldActive then
+        Config.autoFarm = false
+        styleToggle(farmBtn, "Auto Farm: ON", "Auto Farm: OFF", false)
+    else
+        local _, root, hum = getCharRootHum()
+        if hum and root then hum:MoveTo(root.Position) end
+    end
+    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
+end))
+
+trackConn(nextWpBtn.MouseButton1Click:Connect(function()
+    State.waypointIdx = (State.waypointIdx % 8) + 1
+    nextWpBtn.Text = "Cycle WP: W" .. tostring(State.waypointIdx)
+    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
+end))
+
 trackConn(logBtn.MouseButton1Click:Connect(function()
     task.spawn(runCombatRemoteCapture10s)
 end))
@@ -1060,6 +1090,7 @@ local function cleanup()
     if State.unloaded then return end
     State.unloaded = true
     Config.autoFarm = false
+    State.goFieldActive = false
     Config.espMobs = false
     Config.espMaterials = false
     State.combatLogging = false
@@ -1094,7 +1125,6 @@ trackConn(closeBtn.MouseButton1Click:Connect(cleanup))
 -- =========================================================================
 -- 6. STARTUP & LIGHTWEIGHT LOOPS (Zero-Lag)
 -- =========================================================================
--- Run targeted AC Bypass first before enabling ESP/Farm loops
 task.spawn(function()
     runSafeAdonisBypass()
     if State.unloaded then return end
@@ -1102,13 +1132,16 @@ task.spawn(function()
     refreshAllMobEsp()
 end)
 
--- Lightweight farm step loop (runs smoothly on Heartbeat ONLY while Auto Farm is ON)
-trackConn(RunService.Heartbeat:Connect(function(dt)
-    if not Config.autoFarm or not State.acBypassed then return end
-    pcall(stepSafeFarm, dt)
+trackConn(RunService.Heartbeat:Connect(function()
+    if (not Config.autoFarm and not State.goFieldActive) or not State.acBypassed then return end
+    local now = os.clock()
+    local interval = (Config.moveMode == "Glide") and 0.02 or 0.08
+    local elapsed = now - State.lastFarmTick
+    if elapsed < interval then return end
+    State.lastFarmTick = now
+    pcall(stepSafeFarm, math.min(elapsed, 0.1))
 end))
 
--- Lightweight ~4 Hz loop for ESP distances & UI status (no heavy work every frame)
 task.spawn(function()
     local tickNum = 0
     while not State.unloaded do
