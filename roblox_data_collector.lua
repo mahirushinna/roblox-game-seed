@@ -81,16 +81,25 @@ local fn_makefolder = ex("makefolder")
 local fn_setclipboard = ex("setclipboard") or ex("toclipboard")
 local fn_identifyexecutor = ex("identifyexecutor") or ex("getexecutorname")
 
+local MY_ENV = getfenv(1)
+local fn_iscclosure = ex("iscclosure")
+
 -- State
 local State = {
     unloaded = false,
     spyEnabled = true,
+    spyMode = "SAFE_S2C",    -- "SAFE_S2C" | "HOOKFN" | "FULL_NC"
+    acBypassActive = false,
+    acBypassInfo = { funcs = 0, conns = 0, blocked = 0 },
     logIncoming = true,
     autoThrottle = true,
     connections = {},
     remoteHooksActive = false,
-    hookStatus = "none",
+    hookStatus = "safe_s2c",
     unhookNamecall = nil,
+    hookFnInstalled = false,
+    kickHooked = false,
+    oldKick = nil,
     oldFireServer = nil,
     oldInvokeServer = nil,
     oldUnreliableFireServer = nil,
@@ -714,6 +723,7 @@ local function collectScriptsAndAC(deepGc)
                 "Price", "Cost", "Ammo", "FireRate", "Hitbox", "Spread", "Recoil"
             }
             local acKeywords = {
+                "namecallinstance", "indexinstance", "newindexinstance", "namecall", "detector",
                 "anticheat", "cheat", "kick", "ban", "exploit", "speedhack",
                 "fly", "noclip", "teleport", "tamper", "detected", "flag"
             }
@@ -730,30 +740,33 @@ local function collectScriptsAndAC(deepGc)
                     if matched >= 2 then
                         table.insert(gcFindings.interestingTables, sanitizeValue(obj, 0, {}))
                     end
-                elseif ot == "function" and fn_getconstants and #gcFindings.keywordFunctions < 40 then
-                    local okC, consts = pcall(fn_getconstants, obj)
-                    if okC and type(consts) == "table" then
-                        local hits = {}
-                        for _, c in pairs(consts) do
-                            if type(c) == "string" and #c < 40 then
-                                local low = c:lower()
-                                for _, kw in ipairs(acKeywords) do
-                                    if low:find(kw, 1, true) then
-                                        table.insert(hits, c)
-                                        break
+                elseif ot == "function" and fn_getconstants and #gcFindings.keywordFunctions < 50 then
+                    local fEnv = safeCall(getfenv, obj)
+                    if fEnv ~= MY_ENV then
+                        local okC, consts = pcall(fn_getconstants, obj)
+                        if okC and type(consts) == "table" then
+                            local hits = {}
+                            for _, c in pairs(consts) do
+                                if type(c) == "string" and #c < 64 then
+                                    local low = c:lower()
+                                    for _, kw in ipairs(acKeywords) do
+                                        if low:find(kw, 1, true) then
+                                            table.insert(hits, c)
+                                            break
+                                        end
                                     end
                                 end
                             end
-                        end
-                        if #hits > 0 then
-                            local src = "?"
-                            if fn_getinfo then
-                                local okI, info = pcall(fn_getinfo, obj)
-                                if okI and info then
-                                    src = tostring(info.short_src or "?") .. ":" .. tostring(info.name or "?")
+                            if #hits > 0 then
+                                local src = "?"
+                                if fn_getinfo then
+                                    local okI, info = pcall(fn_getinfo, obj)
+                                    if okI and info then
+                                        src = tostring(info.short_src or "?") .. ":" .. tostring(info.name or "?")
+                                    end
                                 end
+                                table.insert(gcFindings.keywordFunctions, { src = src, constants = hits })
                             end
-                            table.insert(gcFindings.keywordFunctions, { src = src, constants = hits })
                         end
                     end
                 end
@@ -873,8 +886,27 @@ local function hookIncomingRemote(remote)
     end
 end
 
-local function installRemoteHooks()
-    -- Hook existing and future incoming RemoteEvents across ReplicatedStorage, Workspace, and LocalPlayer
+local function isAcReportCall(remoteInst, rawArgs, argCount)
+    local rLow = string.lower(tostring(remoteInst.Name or ""))
+    if string.find(rLow, "anticheat", 1, true) or string.find(rLow, "cheat", 1, true) or string.find(rLow, "detect", 1, true) then
+        return true
+    end
+    for i = 1, math.min(argCount or 0, 4) do
+        local v = rawArgs[i]
+        if type(v) == "string" then
+            local low = string.lower(v)
+            if string.find(low, "namecallinstance", 1, true)
+                or string.find(low, "indexinstance", 1, true)
+                or string.find(low, "detector detected", 1, true)
+                or string.find(low, "anticheat", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function installIncomingHooksOnly()
     local containers = { ReplicatedStorage, workspace, LocalPlayer }
     for _, root in ipairs(containers) do
         for _, inst in ipairs(root:GetDescendants()) do
@@ -882,67 +914,82 @@ local function installRemoteHooks()
         end
         trackConn(root.DescendantAdded:Connect(hookIncomingRemote))
     end
+end
 
-    -- Safe __namecall hook (Arceus X / Delta / Solara compatible):
-    -- Prefer getrawmetatable(game).__namecall directly; verify old is a real function & passthrough works.
-    local function installSafeNamecall()
-        if not fn_getnamecallmethod then
-            State.hookStatus = "no_getnamecallmethod"
+local function installSafeNamecall()
+    if State.unhookNamecall then return true end
+    if not fn_getnamecallmethod then
+        State.hookStatus = "no_getnamecallmethod"
+        return false
+    end
+
+    local original, mt = nil, nil
+    if fn_getrawmetatable then
+        local ok, m = pcall(fn_getrawmetatable, game)
+        if ok and type(m) == "table" then
+            local okn, nc = pcall(function() return m.__namecall end)
+            if okn and typeof(nc) == "function" then
+                mt, original = m, nc
+            end
+        end
+    end
+
+    if not original and fn_hookmetamethod then
+        local okh, old = pcall(fn_hookmetamethod, game, "__namecall", function() end)
+        if not okh or typeof(old) ~= "function" then
+            if old ~= nil then pcall(fn_hookmetamethod, game, "__namecall", old) end
+            State.hookStatus = "hookmetamethod_old_" .. typeof(old)
             return false
         end
-
-        local original, mt = nil, nil
+        pcall(fn_hookmetamethod, game, "__namecall", old)
         if fn_getrawmetatable then
-            local ok, m = pcall(fn_getrawmetatable, game)
-            if ok and type(m) == "table" then
-                local okn, nc = pcall(function() return m.__namecall end)
-                if okn and typeof(nc) == "function" then
-                    mt, original = m, nc
-                end
-            end
+            local ok2, m = pcall(fn_getrawmetatable, game)
+            if ok2 and type(m) == "table" then mt = m end
         end
-
-        if not original and fn_hookmetamethod then
-            local okh, old = pcall(fn_hookmetamethod, game, "__namecall", function() end)
-            if not okh or typeof(old) ~= "function" then
-                if old ~= nil then pcall(fn_hookmetamethod, game, "__namecall", old) end
-                State.hookStatus = "hookmetamethod_old_" .. typeof(old)
-                return false
-            end
-            pcall(fn_hookmetamethod, game, "__namecall", old)
-            if fn_getrawmetatable then
-                local ok2, m = pcall(fn_getrawmetatable, game)
-                if ok2 and type(m) == "table" then mt = m end
-            end
-            if not mt then
-                State.hookStatus = "mt_not_writable"
-                return false
-            end
-            original = old
-        end
-
-        if not mt or typeof(original) ~= "function" then
-            State.hookStatus = "no_rawmt"
+        if not mt then
+            State.hookStatus = "mt_not_writable"
             return false
         end
+        original = old
+    end
 
-        if fn_isreadonly and fn_setreadonly then
-            pcall(function()
-                if fn_isreadonly(mt) then fn_setreadonly(mt, false) end
-            end)
-        end
+    if not mt or typeof(original) ~= "function" then
+        State.hookStatus = "no_rawmt"
+        return false
+    end
 
-        local busy = false
-        local hooked = fn_newcclosure(function(self, ...)
-            if busy then return original(self, ...) end
-            local method = fn_getnamecallmethod()
-            if State.spyEnabled and not State.unloaded and not fn_checkcaller() then
-                if method == "FireServer" or method == "InvokeServer" then
-                    if typeof(self) == "Instance" then
-                        local cls = self.ClassName
-                        if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
+    if fn_isreadonly and fn_setreadonly then
+        pcall(function()
+            if fn_isreadonly(mt) then fn_setreadonly(mt, false) end
+        end)
+    end
+
+    local busy = false
+    local hooked = fn_newcclosure(function(self, ...)
+        if busy then return original(self, ...) end
+        local method = fn_getnamecallmethod()
+        if not State.unloaded and not fn_checkcaller() then
+            if State.acBypassActive and method == "Kick" and self == LocalPlayer then
+                State.acBypassInfo.blocked += 1
+                busy = true
+                pcall(logInteraction, "BLOCKED_KICK", { args = table.pack(...) })
+                busy = false
+                return
+            end
+            if typeof(self) == "Instance" then
+                local cls = self.ClassName
+                if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
+                    if method == "FireServer" or method == "InvokeServer" then
+                        local packed = table.pack(...)
+                        if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
+                            State.acBypassInfo.blocked += 1
                             busy = true
-                            local packed = table.pack(...)
+                            pcall(enqueueRemoteEvent, "BLOCKED_AC", self, method, getCallerHint(), packed, packed.n)
+                            busy = false
+                            return
+                        end
+                        if State.spyEnabled and State.spyMode == "FULL_NC" then
+                            busy = true
                             local caller = getCallerHint()
                             pcall(enqueueRemoteEvent, "C->S", self, method, caller, packed, packed.n)
                             busy = false
@@ -950,62 +997,230 @@ local function installRemoteHooks()
                     end
                 end
             end
-            return original(self, ...)
-        end)
-
-        local okw, werr = pcall(function() mt.__namecall = hooked end)
-        if not okw then
-            State.hookStatus = "write_failed"
-            return false
         end
+        return original(self, ...)
+    end)
 
-        local okv, v = pcall(function() return game:GetService("Players") ~= nil end)
-        if not okv or not v then
-            pcall(function() mt.__namecall = original end)
-            State.hookStatus = "verify_failed"
-            return false
-        end
-
-        State.hookStatus = "rawmt_ok"
-        State.unhookNamecall = function()
-            pcall(function() mt.__namecall = original end)
-            if fn_setreadonly then pcall(function() fn_setreadonly(mt, true) end) end
-        end
-        return true
+    local okw = pcall(function() mt.__namecall = hooked end)
+    if not okw then
+        State.hookStatus = "write_failed"
+        return false
     end
 
-    if installSafeNamecall() then
-        State.remoteHooksActive = true
-    elseif fn_hookfunction then
-        -- Fallback when rawmetatable/__namecall cannot be safely hooked
-        local re = Instance.new("RemoteEvent")
-        local ok1, oldFire = pcall(fn_hookfunction, re.FireServer, fn_newcclosure(function(self, ...)
-            if State.spyEnabled and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
-                local packed = table.pack(...)
-                pcall(enqueueRemoteEvent, "C->S", self, "FireServer", getCallerHint(), packed, packed.n)
-            end
-            return State.oldFireServer(self, ...)
-        end))
-        if ok1 and typeof(oldFire) == "function" then
-            State.oldFireServer = oldFire
-            State.remoteHooksActive = true
-            State.hookStatus = "hookfn_ok"
-        end
-        re:Destroy()
+    local okv, v = pcall(function() return game:GetService("Players") ~= nil end)
+    if not okv or not v then
+        pcall(function() mt.__namecall = original end)
+        State.hookStatus = "verify_failed"
+        return false
+    end
 
-        local rf = Instance.new("RemoteFunction")
-        local ok2, oldInv = pcall(fn_hookfunction, rf.InvokeServer, fn_newcclosure(function(self, ...)
-            if State.spyEnabled and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
-                local packed = table.pack(...)
-                pcall(enqueueRemoteEvent, "C->S", self, "InvokeServer", getCallerHint(), packed, packed.n)
+    State.hookStatus = "rawmt_ok"
+    State.remoteHooksActive = true
+    State.unhookNamecall = function()
+        pcall(function() mt.__namecall = original end)
+        if fn_setreadonly then pcall(function() fn_setreadonly(mt, true) end) end
+    end
+    return true
+end
+
+local function installHookFnSpy()
+    if State.hookFnInstalled then return true end
+    if not fn_hookfunction then
+        State.hookStatus = "no_hookfunction"
+        return false
+    end
+    local re = Instance.new("RemoteEvent")
+    local ok1, oldFire = pcall(fn_hookfunction, re.FireServer, fn_newcclosure(function(self, ...)
+        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+            local packed = table.pack(...)
+            if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
+                State.acBypassInfo.blocked += 1
+                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "FireServer", getCallerHint(), packed, packed.n)
+                return
             end
-            return State.oldInvokeServer(self, ...)
-        end))
-        if ok2 and typeof(oldInv) == "function" then
-            State.oldInvokeServer = oldInv
-            State.remoteHooksActive = true
+            pcall(enqueueRemoteEvent, "C->S", self, "FireServer", getCallerHint(), packed, packed.n)
         end
-        rf:Destroy()
+        return State.oldFireServer(self, ...)
+    end))
+    re:Destroy()
+    if ok1 and typeof(oldFire) == "function" then
+        State.oldFireServer = oldFire
+        State.hookFnInstalled = true
+        State.remoteHooksActive = true
+        State.hookStatus = "hookfn_ok"
+    end
+
+    local rf = Instance.new("RemoteFunction")
+    local ok2, oldInv = pcall(fn_hookfunction, rf.InvokeServer, fn_newcclosure(function(self, ...)
+        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+            local packed = table.pack(...)
+            if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
+                State.acBypassInfo.blocked += 1
+                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "InvokeServer", getCallerHint(), packed, packed.n)
+                return nil
+            end
+            pcall(enqueueRemoteEvent, "C->S", self, "InvokeServer", getCallerHint(), packed, packed.n)
+        end
+        return State.oldInvokeServer(self, ...)
+    end))
+    rf:Destroy()
+    if ok2 and typeof(oldInv) == "function" then
+        State.oldInvokeServer = oldInv
+        State.hookFnInstalled = true
+        State.remoteHooksActive = true
+    end
+    return State.hookFnInstalled
+end
+
+local function runAcBypass(statusCb)
+    local patchedFuncs, disabledConns = 0, 0
+    local acSources = {}
+    local neutralized = {}
+
+    local strongTerms = {
+        "namecallinstance", "indexinstance", "newindexinstance",
+        "detector detected", "hookmetamethod", "getrawmetatable",
+        "checkcaller", "anticheat", "cheat detected", "speedhack"
+    }
+    local weakTerms = {
+        "namecall", "detector", "xpcall", "kick", "ban",
+        "exploit", "tamper", "detected", "debug.info"
+    }
+
+    local mySrc = fn_getinfo and safeCall(function() return fn_getinfo(function() end).short_src end) or nil
+
+    local function isCoreOrSelf(fn)
+        if safeCall(getfenv, fn) == MY_ENV then return true end
+        if fn_getinfo then
+            local okI, info = pcall(fn_getinfo, fn)
+            if okI and info and info.short_src then
+                local s = tostring(info.short_src)
+                if mySrc and s == mySrc then return true end
+                if string.find(s, "CoreGui", 1, true)
+                    or string.find(s, "CorePackages", 1, true)
+                    or string.find(s, "RobloxGui", 1, true) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function isAcFunction(fn)
+        if type(fn) ~= "function" then return false end
+        if fn_iscclosure and safeCall(fn_iscclosure, fn) then return false end
+        if isCoreOrSelf(fn) then return false end
+        if not fn_getconstants then return false end
+        local okC, consts = pcall(fn_getconstants, fn)
+        if not okC or type(consts) ~= "table" then return false end
+        local weakHits = 0
+        for _, c in pairs(consts) do
+            if type(c) == "string" and #c < 80 then
+                local low = string.lower(c)
+                for _, s in ipairs(strongTerms) do
+                    if string.find(low, s, 1, true) then
+                        return true
+                    end
+                end
+                for _, w in ipairs(weakTerms) do
+                    if string.find(low, w, 1, true) then
+                        weakHits += 1
+                        break
+                    end
+                end
+            end
+        end
+        return weakHits >= 2
+    end
+
+    if fn_getgc then
+        if statusCb then statusCb("AC Bypass: scanning GC...") end
+        local ok, objects = pcall(fn_getgc, true)
+        if ok and type(objects) == "table" then
+            for i, obj in ipairs(objects) do
+                if i % 1200 == 0 then task.wait() end
+                if type(obj) == "function" and isAcFunction(obj) then
+                    local src = "?"
+                    if fn_getinfo then
+                        local okI, info = pcall(fn_getinfo, obj)
+                        if okI and info and info.short_src then
+                            src = tostring(info.short_src)
+                            acSources[src] = true
+                        end
+                    end
+                    table.insert(neutralized, src)
+                    if fn_hookfunction then
+                        local okH = pcall(fn_hookfunction, obj, fn_newcclosure(function() return end))
+                        if okH then patchedFuncs += 1 end
+                    end
+                end
+            end
+        end
+    end
+
+    if fn_getconnections then
+        local signals = {
+            RunService.Heartbeat,
+            RunService.RenderStepped,
+            RunService.Stepped,
+            ScriptContext.Error,
+            LogService.MessageOut,
+        }
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then
+            table.insert(signals, hum:GetPropertyChangedSignal("WalkSpeed"))
+            table.insert(signals, hum:GetPropertyChangedSignal("JumpPower"))
+            table.insert(signals, hum:GetPropertyChangedSignal("HipHeight"))
+        end
+        for _, sig in ipairs(signals) do
+            local ok, conns = pcall(fn_getconnections, sig)
+            if ok and type(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    local fn = conn.Function
+                    if fn and safeCall(getfenv, fn) ~= MY_ENV then
+                        local hit = isAcFunction(fn)
+                        if not hit and fn_getinfo then
+                            local okI, info = pcall(fn_getinfo, fn)
+                            if okI and info and info.short_src and acSources[tostring(info.short_src)] then
+                                hit = true
+                            end
+                        end
+                        if hit then
+                            local okD = pcall(function() conn:Disable() end)
+                            if okD then disabledConns += 1 end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if fn_hookfunction and not State.kickHooked then
+        local okK, oldK = pcall(fn_hookfunction, LocalPlayer.Kick, fn_newcclosure(function(self, ...)
+            if State.acBypassActive and not fn_checkcaller() and self == LocalPlayer then
+                State.acBypassInfo.blocked += 1
+                pcall(logInteraction, "BLOCKED_KICK_FN", { args = table.pack(...) })
+                return
+            end
+            return State.oldKick(self, ...)
+        end))
+        if okK and typeof(oldK) == "function" then
+            State.oldKick = oldK
+            State.kickHooked = true
+        end
+    end
+
+    State.acBypassActive = true
+    State.acBypassInfo.funcs += patchedFuncs
+    State.acBypassInfo.conns += disabledConns
+    writeDumpFile("05b_ac_bypass_log.json", jsonEncodeSafe({
+        patchedFuncs = patchedFuncs,
+        disabledConns = disabledConns,
+        kickHooked = State.kickHooked,
+        sources = neutralized,
+    }))
+    if statusCb then
+        statusCb(string.format("AC Bypass: %d fn, %d conn", patchedFuncs, disabledConns))
     end
 end
 
@@ -1219,14 +1434,14 @@ local function dumpClientScripts(statusCb)
     statusCb(string.format("Decompiled up to %d scripts", maxDump))
 end
 
--- Initial data collection
+-- Initial data collection (Safe mode on startup: NO __namecall hook installed automatically)
 local envReport = collectEnvReport()
 collectServicesTree()
 local latestEntityData = collectPlayerAndEntities()
 local latestAcData = collectScriptsAndAC(false)
 generateAIBrief(envReport, latestEntityData, latestAcData)
 
-installRemoteHooks()
+installIncomingHooksOnly()
 installInteractionWatchers()
 
 -- Background periodic flush
@@ -1246,7 +1461,7 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = uiParent
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 310, 0, 290)
+frame.Size = UDim2.new(0, 310, 0, 324)
 frame.Position = UDim2.new(0, 18, 0, 80)
 frame.BackgroundColor3 = Color3.fromRGB(20, 23, 31)
 frame.BorderSizePixel = 0
@@ -1368,17 +1583,18 @@ local function makeBtn(text, xScale, yPos, wScale, color)
     return b
 end
 
-local spyBtn = makeBtn("Spy: ON", 0, 92, 0.5, Color3.fromRGB(39, 130, 86))
-local ignoreLastBtn = makeBtn("Ignore Last Remote", 0.5, 92, 0.5, Color3.fromRGB(70, 78, 98))
+local spyBtn = makeBtn("Spy: Safe (S->C)", 0, 92, 0.5, Color3.fromRGB(39, 130, 86))
+local acBypassBtn = makeBtn("AC Bypass", 0.5, 92, 0.5, Color3.fromRGB(168, 98, 38))
 local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local decompBtn = makeBtn("Dump Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
 local exportBtn = makeBtn("Export Brief", 0.5, 160, 0.5, Color3.fromRGB(46, 134, 222))
-local copyBtn = makeBtn("Copy Brief / Path to Clipboard", 0, 194, 1.0, Color3.fromRGB(42, 49, 66))
+local ignoreLastBtn = makeBtn("Ignore Last Remote", 0, 194, 0.5, Color3.fromRGB(70, 78, 98))
+local copyBtn = makeBtn("Copy Brief / Path", 0.5, 194, 0.5, Color3.fromRGB(42, 49, 66))
 
 local footerLbl = Instance.new("TextLabel")
 footerLbl.Size = UDim2.new(1, 0, 0, 20)
-footerLbl.Position = UDim2.new(0, 0, 0, 228)
+footerLbl.Position = UDim2.new(0, 0, 0, 262)
 footerLbl.BackgroundTransparency = 1
 footerLbl.Text = "Dir: " .. State.dumpDir
 footerLbl.TextColor3 = Color3.fromRGB(140, 152, 175)
@@ -1388,16 +1604,17 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "Ready. Play normally & click Export when done."
+local customMsg = "Safe Mode (S->C). Click AC Bypass before Full Spy."
 
 local function refreshStatusText()
     statusLbl.Text = string.format(
-        "Remotes: %d | Events: %d | NPCs: %d | Scripts: %d\nHook: %s | %s",
+        "Remotes: %d | Events: %d | NPCs: %d | Scripts: %d\nMode: %s (%s) | %s",
         State.stats.remotesLogged,
         State.stats.interactionsLogged,
         State.stats.entitiesFound,
         State.stats.scriptsFound,
-        State.remoteHooksActive and ("OK(" .. State.hookStatus .. ")") or ("OFF(" .. State.hookStatus .. ")"),
+        State.spyMode,
+        State.acBypassActive and ("AC:" .. State.acBypassInfo.funcs .. "f/" .. State.acBypassInfo.conns .. "c") or "NoAC",
         customMsg
     )
 end
@@ -1430,7 +1647,7 @@ local minimized = false
 trackConn(minBtn.MouseButton1Click:Connect(function()
     minimized = not minimized
     body.Visible = not minimized
-    frame.Size = minimized and UDim2.new(0, 220, 0, 32) or UDim2.new(0, 310, 0, 290)
+    frame.Size = minimized and UDim2.new(0, 220, 0, 32) or UDim2.new(0, 310, 0, 324)
     minBtn.Text = minimized and "+" or "-"
 end))
 
@@ -1442,9 +1659,59 @@ trackConn(markBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConn(spyBtn.MouseButton1Click:Connect(function()
-    State.spyEnabled = not State.spyEnabled
-    spyBtn.Text = State.spyEnabled and "Spy: ON" or "Spy: OFF"
-    spyBtn.BackgroundColor3 = State.spyEnabled and Color3.fromRGB(39, 130, 86) or Color3.fromRGB(130, 65, 65)
+    if State.spyMode == "SAFE_S2C" then
+        State.spyMode = "HOOKFN"
+        installHookFnSpy()
+        spyBtn.Text = "Spy: HookFn"
+        spyBtn.BackgroundColor3 = Color3.fromRGB(185, 130, 35)
+        customMsg = "HookFn active (no __namecall)."
+    elseif State.spyMode == "HOOKFN" then
+        task.spawn(function()
+            if not State.acBypassActive then
+                runAcBypass(function(msg)
+                    customMsg = msg
+                    refreshStatusText()
+                end)
+            end
+            State.spyMode = "FULL_NC"
+            local ok = installSafeNamecall()
+            if ok then
+                spyBtn.Text = "Spy: Full (__nc)"
+                spyBtn.BackgroundColor3 = Color3.fromRGB(165, 55, 60)
+                customMsg = "Full __namecall active!"
+            else
+                State.spyMode = "SAFE_S2C"
+                spyBtn.Text = "Spy: Safe (S->C)"
+                spyBtn.BackgroundColor3 = Color3.fromRGB(39, 130, 86)
+                customMsg = "Full hook aborted (" .. State.hookStatus .. ")"
+            end
+            refreshStatusText()
+        end)
+    else
+        State.spyMode = "SAFE_S2C"
+        if State.unhookNamecall then
+            pcall(State.unhookNamecall)
+            State.unhookNamecall = nil
+        end
+        spyBtn.Text = "Spy: Safe (S->C)"
+        spyBtn.BackgroundColor3 = Color3.fromRGB(39, 130, 86)
+        customMsg = "Reverted to Safe (S->C only)."
+    end
+    refreshStatusText()
+end))
+
+trackConn(acBypassBtn.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        runAcBypass(function(msg)
+            customMsg = msg
+            refreshStatusText()
+        end)
+        if State.acBypassActive then
+            acBypassBtn.Text = "AC Bypassed"
+            acBypassBtn.BackgroundColor3 = Color3.fromRGB(46, 130, 95)
+        end
+        refreshStatusText()
+    end)
 end))
 
 trackConn(ignoreLastBtn.MouseButton1Click:Connect(function()
@@ -1532,6 +1799,9 @@ local function cleanup()
         local rf = Instance.new("RemoteFunction")
         pcall(fn_hookfunction, rf.InvokeServer, State.oldInvokeServer)
         rf:Destroy()
+    end
+    if State.oldKick and fn_hookfunction then
+        pcall(fn_hookfunction, LocalPlayer.Kick, State.oldKick)
     end
 
     for _, conn in ipairs(State.connections) do
