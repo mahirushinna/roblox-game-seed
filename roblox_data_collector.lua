@@ -1064,7 +1064,7 @@ local function installHookFnSpy()
     end
     local re = Instance.new("RemoteEvent")
     local ok1, oldFire = pcall(fn_hookfunction, re.FireServer, fn_newcclosure(function(self, ...)
-        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent")) then
             local packed = table.pack(...)
             if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
                 State.acBypassInfo.blocked += 1
@@ -1085,7 +1085,7 @@ local function installHookFnSpy()
 
     local rf = Instance.new("RemoteFunction")
     local ok2, oldInv = pcall(fn_hookfunction, rf.InvokeServer, fn_newcclosure(function(self, ...)
-        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" then
+        if State.spyEnabled and State.spyMode == "HOOKFN" and not State.unloaded and not fn_checkcaller() and typeof(self) == "Instance" and self:IsA("RemoteFunction") then
             local packed = table.pack(...)
             if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
                 State.acBypassInfo.blocked += 1
@@ -1112,26 +1112,28 @@ local function runAcBypass(statusCb, acDataOut)
 
     local strongTerms = {
         "namecallinstance", "indexinstance", "newindexinstance",
-        "detector detected", "hookmetamethod", "getrawmetatable",
-        "checkcaller", "anticheat", "cheat detected", "speedhack"
-    }
-    local weakTerms = {
-        "namecall", "detector", "xpcall", "kick", "ban",
-        "exploit", "tamper", "detected", "debug.info"
+        "detector detected", "anti kick found", "tamper protection",
+        "acli-", "getundetectedcontent", "loading error [environment",
+        "hookmetamethod", "getrawmetatable"
     }
 
     local mySrc = fn_getinfo and safeCall(function() return fn_getinfo(function() end).short_src end) or nil
 
-    local function isCoreOrSelf(fn)
+    local function isProtectedGameOrSelf(fn)
         if safeCall(getfenv, fn) == MY_ENV then return true end
         if fn_getinfo then
             local okI, info = pcall(fn_getinfo, fn)
             if okI and info and info.short_src then
                 local s = tostring(info.short_src)
                 if mySrc and s == mySrc then return true end
+                -- Never neutralize core Roblox or game gameplay/camera/UI modules
                 if string.find(s, "CoreGui", 1, true)
                     or string.find(s, "CorePackages", 1, true)
-                    or string.find(s, "RobloxGui", 1, true) then
+                    or string.find(s, "RobloxGui", 1, true)
+                    or string.sub(s, 1, 8) == "Players."
+                    or string.sub(s, 1, 18) == "ReplicatedStorage."
+                    or string.sub(s, 1, 16) == "ReplicatedFirst."
+                    or string.sub(s, 1, 10) == "Workspace." then
                     return true
                 end
             end
@@ -1139,14 +1141,26 @@ local function runAcBypass(statusCb, acDataOut)
         return false
     end
 
+    local function isAdonisSource(s)
+        if type(s) ~= "string" then return false end
+        return string.sub(s, 1, 8) == ".Client."
+            or string.find(s, "Anti_Cheat", 1, true) ~= nil
+            or string.find(s, "ClientMover", 1, true) ~= nil
+    end
+
     local function isAcFunction(fn)
         if type(fn) ~= "function" then return false end
         if fn_iscclosure and safeCall(fn_iscclosure, fn) then return false end
-        if isCoreOrSelf(fn) then return false end
+        if isProtectedGameOrSelf(fn) then return false end
+        if fn_getinfo then
+            local okI, info = pcall(fn_getinfo, fn)
+            if okI and info and info.short_src and isAdonisSource(tostring(info.short_src)) then
+                return true
+            end
+        end
         if not fn_getconstants then return false end
         local okC, consts = pcall(fn_getconstants, fn)
         if not okC or type(consts) ~= "table" then return false end
-        local weakHits = 0
         for _, c in pairs(consts) do
             if type(c) == "string" and #c < 80 then
                 local low = string.lower(c)
@@ -1155,15 +1169,9 @@ local function runAcBypass(statusCb, acDataOut)
                         return true
                     end
                 end
-                for _, w in ipairs(weakTerms) do
-                    if string.find(low, w, 1, true) then
-                        weakHits += 1
-                        break
-                    end
-                end
             end
         end
-        return weakHits >= 2
+        return false
     end
 
     if fn_getgc then
@@ -1175,7 +1183,7 @@ local function runAcBypass(statusCb, acDataOut)
                 "rawmetamethod", "Detected", "RLocked"
             }
             local function neutralizeFn(fn, returnVal, label)
-                if type(fn) ~= "function" or isCoreOrSelf(fn) then return end
+                if type(fn) ~= "function" or isProtectedGameOrSelf(fn) then return end
                 if fn_iscclosure and safeCall(fn_iscclosure, fn) then return end
                 local src = label or "?"
                 if fn_getinfo then
@@ -1598,17 +1606,37 @@ local CORE_SCRIPT_SKIP = {
     BaseCamera = true, ClassicCamera = true, Poppercam = true, Invisicam = true,
 }
 
+local PRIORITY_SCRIPT_PATTERNS = {
+    "M20_TargetingCombat", "M23_RemotesItemOps", "M12_Cooldowns", "M18_InputKeyDown",
+    "M04_MovementHumanoid", "M03_ConfigTables", "M17_Interiors", "M29_ShopBuySell",
+    "M32_StatsFinalize", "SkillKitClient", "SkillPredict", "CombatClient",
+    "CriticalClient", "ParryMove", "AirStep", "M1Step", "DashStrike",
+    "QuestUIController", "StateManager", "CombatSpecs", "SkillShared",
+    "CombatFeel", "Anti", "CLIENT"
+}
+
+local function isPriorityScriptName(name)
+    for _, pat in ipairs(PRIORITY_SCRIPT_PATTERNS) do
+        if string.find(name, pat, 1, true) then return true end
+    end
+    return false
+end
+
 local function dumpClientScripts(statusCb, isAuto)
     if not fn_decompile then
         if statusCb then statusCb("No decompile() on this executor") end
         return
     end
-    local targets = {}
+    local priorityTargets, otherTargets = {}, {}
     local seenScr = {}
     local function addScr(inst)
         if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
             seenScr[inst] = true
-            table.insert(targets, inst)
+            if isPriorityScriptName(inst.Name) then
+                table.insert(priorityTargets, inst)
+            else
+                table.insert(otherTargets, inst)
+            end
         end
     end
     local function gather(root)
@@ -1617,30 +1645,29 @@ local function dumpClientScripts(statusCb, isAuto)
             addScr(d)
         end
     end
-    -- Priority order: game logic scripts first; skip heavy NilInstances/PlayerGui in auto mode
+    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
     gather(LocalPlayer:FindFirstChild("PlayerScripts"))
     gather(ReplicatedFirst)
     gather(ReplicatedStorage)
-    if not isAuto then
-        gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-        if fn_getnilinstances then
-            local okN, nils = pcall(fn_getnilinstances)
-            if okN and type(nils) == "table" then
-                for _, inst in ipairs(nils) do
-                    if typeof(inst) == "Instance" then addScr(inst) end
-                end
+    if not isAuto and fn_getnilinstances then
+        local okN, nils = pcall(fn_getnilinstances)
+        if okN and type(nils) == "table" then
+            for _, inst in ipairs(nils) do
+                if typeof(inst) == "Instance" then addScr(inst) end
             end
         end
     end
 
-    local maxDump = math.min(#targets, isAuto and 40 or 100)
-    local baseDelay = isAuto and 0.40 or 0.25
+    -- If un-dumped priority logic scripts exist, dump those first (~25 max) before touching other scripts
+    local targets = (#priorityTargets > 0) and priorityTargets or otherTargets
+    local maxDump = math.min(#targets, (#priorityTargets > 0) and 28 or (isAuto and 25 or 60))
+    local baseDelay = isAuto and 0.60 or 0.45
     for i = 1, maxDump do
         if State.unloaded then break end
         local scr = targets[i]
         State.decompiledSet[scr] = true
-        if statusCb and (i == 1 or i % 5 == 0) then
-            statusCb(string.format("%s Decompile %d/%d...", isAuto and "Lite" or "Dump", i, maxDump))
+        if statusCb then
+            statusCb(string.format("Smart Dump %d/%d: %s", i, maxDump, scr.Name))
         end
         local t0 = os.clock()
         local ok, src = pcall(fn_decompile, scr)
@@ -1652,17 +1679,16 @@ local function dumpClientScripts(statusCb, isAuto)
             extractStaticLogic(fullPath, src)
             State.stats.decompiled += 1
         end
-        -- Adaptive thermal/FPS cooldown on mobile
         local waitTime = baseDelay
         if dt > 0.08 then
-            waitTime = math.max(baseDelay, math.min(isAuto and 1.5 or 1.0, dt * (isAuto and 3 or 2)))
+            waitTime = math.max(baseDelay, math.min(2.0, dt * 3))
         end
         task.wait(waitTime)
     end
     writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
     State.dirtyBrief = true
     if statusCb then
-        statusCb(string.format("Decompiled %d | Logic: %d lines", State.stats.decompiled, #State.staticLogicLines))
+        statusCb(string.format("Dumped %d (+%d left) | Logic: %d", State.stats.decompiled, #targets - maxDump + (#priorityTargets > 0 and #otherTargets or 0), #State.staticLogicLines))
     end
 end
 
@@ -1738,7 +1764,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v3.1 LITE | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v3.2 ZERO-LAG | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
@@ -1830,8 +1856,8 @@ local function makeBtn(text, xScale, yPos, wScale, color)
     return b
 end
 
-local spyBtn = makeBtn("Spy: HookFn (Auto)", 0, 92, 0.5, Color3.fromRGB(185, 130, 35))
-local acBypassBtn = makeBtn("AC Bypass (Auto)", 0.5, 92, 0.5, Color3.fromRGB(46, 130, 95))
+local spyBtn = makeBtn("Spy: Safe (S->C)", 0, 92, 0.5, Color3.fromRGB(39, 130, 86))
+local acBypassBtn = makeBtn("AC Bypass (Targeted)", 0.5, 92, 0.5, Color3.fromRGB(165, 55, 60))
 local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local decompBtn = makeBtn("Dump Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
@@ -1851,7 +1877,7 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "LITE AUTO: initializing smoothly..."
+local customMsg = "ZERO-LAG ready (Safe S->C). Tap AC Bypass -> Spy for C->S"
 
 local function refreshStatusText()
     if State.isMinimized then return end
@@ -1868,37 +1894,7 @@ local function refreshStatusText()
     )
 end
 
--- Fully Automatic Background Pipeline (single GC pass + adaptive decompile)
-task.spawn(function()
-    task.wait(1.2)
-    if State.unloaded then return end
-    customMsg = "Auto 1/3: Single GC Scan & AC Bypass..."
-    pcall(runAcBypass, function(msg) customMsg = msg end, latestAcData)
-    State.dirtyBrief = true
-    if State.acBypassActive then
-        acBypassBtn.Text = "AC Bypassed"
-        acBypassBtn.BackgroundColor3 = Color3.fromRGB(46, 130, 95)
-    end
-
-    task.wait(0.3)
-    if State.unloaded then return end
-    if installHookFnSpy() then
-        State.spyMode = "HOOKFN"
-        spyBtn.Text = "Spy: HookFn (Auto)"
-        spyBtn.BackgroundColor3 = Color3.fromRGB(185, 130, 35)
-    else
-        State.spyMode = "SAFE_S2C"
-        spyBtn.Text = "Spy: Safe (S->C)"
-        spyBtn.BackgroundColor3 = Color3.fromRGB(39, 130, 86)
-    end
-
-    task.wait(1.0)
-    if State.unloaded then return end
-    customMsg = "Auto 3/3: Lite Decompile (smooth)..."
-    dumpClientScripts(function(msg) customMsg = msg end, true)
-    pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
-    customMsg = "LIVE Recording (smooth mode)"
-end)
+-- No heavy GC / HookFn / decompile auto-runs on startup (keeps 60 FPS & zero heat on mobile)
 
 -- Dragging (Mouse + Touch)
 do
