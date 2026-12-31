@@ -1,8 +1,8 @@
 --[[
-    monica | SBO:R Safe Hub v2.3
+    monica | SBO:R Safe Hub v2.4
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
-    - Auto Farm styles: Behind (backstab) & Underground (supine lying-on-back aiming sword up at mob)
+    - Auto Farm styles: Behind (backstab) & Underground (supine lying-on-back aiming sword up at mob) + Auto KeyF Skill when ready
     - Mob Gather (Experimental): Vacuum (NetOwner CFrame pull) & AggroLure (server-safe cluster + underground cleave)
     - Safe Move Speed assist (MoveDirection CFrame assist; never touches Humanoid.WalkSpeed)
     - Boss Scanner & Auto Boss by Player Level (Floor 1 Fierce Bulbous Bull pad + IsBoss detection)
@@ -179,6 +179,10 @@ local State = {
     lastAttackTime = 0,
     nextAttackDelay = 0.40,
     lastSkillTime = 0,
+    lastSkillFiredTime = 0,
+    lastSkillBySlot = {},
+    skillFlip = false,
+    skillStatusSub = nil,
     lastMoveTime = 0,
     lastJumpCheck = 0,
     lastPos = nil,
@@ -718,46 +722,103 @@ local function findGuiButton(names)
     return nil
 end
 
-local function triggerGuiButton(btn)
-    if not btn or not btn.Visible then return false end
-    local fired = false
+local function isGuiVisibleOnScreen(inst)
+    if not inst then return false end
+    local sg = inst:FindFirstAncestorOfClass("ScreenGui")
+    if sg and not sg.Enabled then return false end
+    local cur = inst
+    while cur and cur:IsA("GuiObject") do
+        if not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function makeTouchInputObj(btn, stateEnum)
+    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
+    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
+    return {
+        UserInputType = Enum.UserInputType.Touch,
+        UserInputState = stateEnum,
+        KeyCode = Enum.KeyCode.Unknown,
+        Position = Vector3.new(cx, cy, 0),
+        Delta = Vector3.zero,
+    }
+end
+
+local function fireSignalWithConns(sig, ...)
+    if not sig then return false, false end
+    local args = table.pack(...)
+    if fn_getconnections then
+        local okC, conns = pcall(fn_getconnections, sig)
+        if okC and type(conns) == "table" then
+            local enabledCount = 0
+            for _, c in ipairs(conns) do
+                if c and (c.Enabled == nil or c.Enabled) then
+                    enabledCount = enabledCount + 1
+                end
+            end
+            if enabledCount == 0 then
+                return false, true
+            end
+            if fn_firesignal and args.n == 0 then
+                if pcall(fn_firesignal, sig) then
+                    return true, true
+                end
+            end
+            local anyFired = false
+            for _, c in ipairs(conns) do
+                if c and (c.Enabled == nil or c.Enabled) then
+                    if type(c.Fire) == "function" then
+                        task.spawn(pcall, c.Fire, c, table.unpack(args, 1, args.n))
+                        anyFired = true
+                    elseif c.Function then
+                        task.spawn(pcall, c.Function, table.unpack(args, 1, args.n))
+                        anyFired = true
+                    end
+                end
+            end
+            return anyFired, true
+        end
+    end
     if fn_firesignal then
-        for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "MouseButton1Up" }) do
-            local okS, sig = pcall(function() return btn[sigName] end)
-            if okS and sig then
-                if pcall(fn_firesignal, sig) then fired = true end
+        local ok = pcall(fn_firesignal, sig, table.unpack(args, 1, args.n))
+        return ok, false
+    end
+    return false, false
+end
+
+local function triggerGuiButton(btn, includeTouchInput)
+    if not isGuiVisibleOnScreen(btn) then return false end
+    local fired = false
+    for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "MouseButton1Up" }) do
+        local okS, sig = pcall(function() return btn[sigName] end)
+        if okS and sig then
+            local did = fireSignalWithConns(sig)
+            if did then fired = true end
+        end
+    end
+    if includeTouchInput or not fired then
+        local okT, tSig = pcall(function() return btn.TouchTap end)
+        if okT and tSig then
+            local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
+            local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
+            if fireSignalWithConns(tSig, { Vector2.new(cx, cy) }) then
+                fired = true
             end
         end
-        if fired then return true end
-    end
-    if fn_getconnections then
-        for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "InputBegan" }) do
-            local okSig, sig = pcall(function() return btn[sigName] end)
-            if okSig and sig then
-                local okC, conns = pcall(fn_getconnections, sig)
-                if okC and type(conns) == "table" then
-                    for _, conn in ipairs(conns) do
-                        if conn.Enabled then
-                            if sigName == "InputBegan" then
-                                local fakeInput = { UserInputType = Enum.UserInputType.Touch, UserInputState = Enum.UserInputState.Begin, Position = Vector3.zero }
-                                if type(conn.Fire) == "function" then
-                                    task.spawn(pcall, conn.Fire, conn, fakeInput, false)
-                                    fired = true
-                                elseif conn.Function then
-                                    task.spawn(pcall, conn.Function, fakeInput, false)
-                                    fired = true
-                                end
-                            else
-                                if type(conn.Fire) == "function" then
-                                    task.spawn(pcall, conn.Fire, conn)
-                                    fired = true
-                                elseif conn.Function then
-                                    task.spawn(pcall, conn.Function)
-                                    fired = true
-                                end
-                            end
-                        end
-                    end
+        local okB, bSig = pcall(function() return btn.InputBegan end)
+        if okB and bSig then
+            local inpBegin = makeTouchInputObj(btn, Enum.UserInputState.Begin)
+            if fireSignalWithConns(bSig, inpBegin, false) then
+                fired = true
+                local okE, eSig = pcall(function() return btn.InputEnded end)
+                if okE and eSig then
+                    task.delay(0.05, function()
+                        if State.unloaded then return end
+                        local inpEnd = makeTouchInputObj(btn, Enum.UserInputState.End)
+                        fireSignalWithConns(eSig, inpEnd, false)
+                    end)
                 end
             end
         end
@@ -804,22 +865,85 @@ local function ensureWeaponDrawn(char)
     end
 end
 
+local function inspectSkillOrb(keyFrame, keyChar)
+    if not isGuiVisibleOnScreen(keyFrame) then
+        return false, "an"
+    end
+    for _, d in ipairs(keyFrame:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and (d.TextTransparency or 0) < 0.95 then
+            local txt = string.gsub(d.Text or "", "^%s*(.-)%s*$", "%1")
+            if txt ~= "" and string.upper(txt) ~= keyChar then
+                if string.match(txt, "^%d+%.?%d*s?$") then
+                    local num = tonumber((string.gsub(txt, "s$", "")))
+                    if num and num > 0 then
+                        return false, txt
+                    end
+                end
+            end
+        end
+    end
+    return true, "ready"
+end
+
+local function triggerSkillOrb(keyFrame)
+    if not isGuiVisibleOnScreen(keyFrame) then return false end
+    local pad = keyFrame:FindFirstChild("HitPad")
+    if State.skillFlip then
+        if triggerGuiButton(keyFrame, true) then return true end
+        if pad and triggerGuiButton(pad, true) then return true end
+    else
+        if pad and triggerGuiButton(pad, true) then return true end
+        if triggerGuiButton(keyFrame, true) then return true end
+    end
+    return false
+end
+
 local function triggerSkillSafe()
     local now = os.clock()
-    if now - State.lastSkillTime < (2.5 + math.random() * 1.3) then return end
-    State.lastSkillTime = now
-    local skillBtn = findGuiButton({ "MobileSkillButton", "SkillButton" })
-    if skillBtn and triggerGuiButton(skillBtn) then return end
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local bar = pgui and pgui:FindFirstChild("SkillBarGui")
     local orbs = bar and bar:FindFirstChild("SkillOrbs")
     if orbs then
-        for _, keyName in ipairs({ "KeyF", "KeyG", "KeyT" }) do
-            local keyFrame = orbs:FindFirstChild(keyName)
-            local pad = keyFrame and keyFrame:FindFirstChild("HitPad")
-            if pad and triggerGuiButton(pad) then return end
+        -- Priority 1: Always press KeyF as soon as it lights up (ready)
+        local keyF = orbs:FindFirstChild("KeyF")
+        if keyF then
+            local readyF = inspectSkillOrb(keyF, "F")
+            if readyF and (now - State.lastSkillTime >= 0.32) then
+                State.lastSkillTime = now
+                State.skillFlip = not State.skillFlip
+                if triggerSkillOrb(keyF) then
+                    State.lastSkillFiredTime = now
+                    return true
+                end
+            end
         end
+        -- Optional secondary slots G/T if actually equipped and ready
+        for _, slot in ipairs({ { name = "KeyG", key = "G", attr = "SkillSlot_G" }, { name = "KeyT", key = "T", attr = "SkillSlot_T" } }) do
+            local eq = LocalPlayer:GetAttribute(slot.attr)
+            if type(eq) == "string" and eq ~= "" and eq ~= "none" then
+                local kf = orbs:FindFirstChild(slot.name)
+                local lastT = State.lastSkillBySlot[slot.name] or 0
+                if kf and (now - lastT >= 0.45) and inspectSkillOrb(kf, slot.key) then
+                    State.lastSkillBySlot[slot.name] = now
+                    if triggerSkillOrb(kf) then
+                        State.lastSkillFiredTime = now
+                        return true
+                    end
+                end
+            end
+        end
+        return false
     end
+
+    -- Legacy fallback only if SkillOrbs doesn't exist
+    if now - State.lastSkillTime < 2.5 then return false end
+    local skillBtn = findGuiButton({ "MobileSkillButton", "SkillButton" })
+    if skillBtn and triggerGuiButton(skillBtn, true) then
+        State.lastSkillTime = now
+        State.lastSkillFiredTime = now
+        return true
+    end
+    return false
 end
 
 -- =========================================================================
@@ -1782,11 +1906,11 @@ local function stepSafeFarm(dt)
         moveTowardsPoint(root, hum, standPos, mobPos, dt, useCFramePos)
         if distToMob <= atkRangeEff then
             local now = os.clock()
+            if Config.autoSkill then triggerSkillSafe() end
             if now - State.lastAttackTime >= State.nextAttackDelay then
                 State.lastAttackTime = now
                 State.nextAttackDelay = 0.36 + math.random() * 0.14
                 triggerRealAttack(hum)
-                if Config.autoSkill then triggerSkillSafe() end
             end
         end
         State.statusMsg = string.format("%s %s (%.0fm)", meta.isBoss and "[BOSS]" or "->", meta.name, distToMob)
@@ -1816,11 +1940,11 @@ local function stepSafeFarm(dt)
         end
 
         local now = os.clock()
+        if Config.autoSkill then triggerSkillSafe() end
         if now - State.lastAttackTime >= State.nextAttackDelay then
             State.lastAttackTime = now
             State.nextAttackDelay = 0.36 + math.random() * 0.14
             triggerRealAttack(hum)
-            if Config.autoSkill then triggerSkillSafe() end
         end
         State.statusMsg = string.format("%s %s (%d/%d)", meta.isBoss and "[BOSS]" or "Hit", meta.name, math.floor(mHum.Health), math.floor(mHum.MaxHealth))
     end
@@ -2712,9 +2836,12 @@ addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thu
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
     end, 8)
 
-addToggleCard(pFarm, "Auto Skill (F / G / T)", "Tu dung ky nang khi het hoi chieu",
-    function() return Config.autoSkill end,
-    function(v) Config.autoSkill = v end, 9)
+do
+    local _, skillSub = addToggleCard(pFarm, "Auto Skill (Nut F)", "Tu bam nut F ngay khi sang (het hoi chieu)",
+        function() return Config.autoSkill end,
+        function(v) Config.autoSkill = v end, 9)
+    State.skillStatusSub = skillSub
+end
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
@@ -3123,6 +3250,30 @@ task.spawn(function()
                 local netTxt = gs.unknownOwner and "Net:?" or string.format("Net:%d/%d", gs.owned, gs.total)
                 local warnTxt = (not gs.unknownOwner and gs.total > 0 and gs.owned == 0) and " [Server lock -> thu Du Quai]" or ""
                 State.gatherStatusSub.Text = string.format("Hut: %d con (%s) | %s%s", gs.total, gs.phase, netTxt, warnTxt)
+            end
+        end
+        if State.skillStatusSub then
+            if not Config.autoSkill then
+                State.skillStatusSub.Text = "Dang tat | Bat de tu bam nut F khi sang"
+            else
+                local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                local bar = pgui and pgui:FindFirstChild("SkillBarGui")
+                local orbs = bar and bar:FindFirstChild("SkillOrbs")
+                local keyF = orbs and orbs:FindFirstChild("KeyF")
+                if not keyF then
+                    State.skillStatusSub.Text = "Tu bam F khi sang | Cho thanh Skill..."
+                else
+                    local readyF, detailF = inspectSkillOrb(keyF, "F")
+                    if os.clock() - State.lastSkillFiredTime < 1.1 then
+                        State.skillStatusSub.Text = "Nut F: DA BAM!"
+                    elseif readyF then
+                        State.skillStatusSub.Text = "Nut F: SANG (san sang bam)"
+                    elseif detailF == "an" then
+                        State.skillStatusSub.Text = "Nut F: Dang an (chua rut kiem/UI)"
+                    else
+                        State.skillStatusSub.Text = string.format("Nut F: Hoi chieu (%s)", tostring(detailF))
+                    end
+                end
             end
         end
         if State.shopSummarySub then
