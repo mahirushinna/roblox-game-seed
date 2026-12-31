@@ -1,12 +1,10 @@
 --[[
-    monica | SBO:R Safe Hub v2.4
+    monica | SBO:R Safe Hub v2.5
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
-    - Auto Farm styles: Behind (backstab) & Underground (supine lying-on-back aiming sword up at mob) + Auto KeyF Skill when ready
-    - Mob Gather (Experimental): Vacuum (NetOwner CFrame pull) & AggroLure (server-safe cluster + underground cleave)
-    - Safe Move Speed assist (MoveDirection CFrame assist; never touches Humanoid.WalkSpeed)
-    - Boss Scanner & Auto Boss by Player Level (Floor 1 Fierce Bulbous Bull pad + IsBoss detection)
-    - Real Mob Name & Level resolver via Camera.HBGuis / Config + Zero-Lag ESP + Fly + Safe Noclip
+    - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
+    - Mob Gather (Experimental): Vacuum (NetOwner CFrame pull) & AggroLure + Safe Auto Skill (KeyF lock-free 4-layer trigger)
+    - Safe Move Speed assist + Boss Scanner & Auto Boss by Player Level + Shop Tele + ESP + Fly + Safe Noclip
 ]]
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -103,11 +101,13 @@ local Config = {
 
     -- Combat / Farm
     autoFarm = false,
+    farmRouteMode = "BossLine", -- "BossLine" | "Circle"
     moveMode = "FlyNoclip",   -- "FlyNoclip" | "Walk"
     hitPosMode = "Behind",    -- "Behind" | "Underground"
     underDepth = 5.0,
     standOffset = 4.5,
     farmRange = 3000,
+    encounterRadius = 115,
     attackRange = 9.0,
     autoSkill = true,
     autoRetreat = true,
@@ -181,8 +181,16 @@ local State = {
     lastSkillTime = 0,
     lastSkillFiredTime = 0,
     lastSkillBySlot = {},
-    skillFlip = false,
+    skillPressPendingUntil = 0,
+    skillMethodIdx = 1,
+    skillFailCount = 0,
+    skillBackoffUntil = 0,
     skillStatusSub = nil,
+    bossRouteStartPos = nil,
+    bossRouteLeg = "ToBoss",
+    cachedMapBossPos = nil,
+    cachedMapBossFloor = nil,
+    cachedMapBossTs = 0,
     lastMoveTime = 0,
     lastJumpCheck = 0,
     lastPos = nil,
@@ -447,7 +455,10 @@ local function resolveMobMeta(model, forceRefresh)
     if string.find(lowerName, "fierce", 1, true)
         or string.find(lowerName, "boss", 1, true)
         or string.find(lowerName, "illfang", 1, true)
-        or string.find(lowerName, "kobold lord", 1, true) then
+        or string.find(lowerName, "kobold lord", 1, true)
+        or string.find(lowerName, "lord slug", 1, true)
+        or string.find(lowerName, "stallord", 1, true)
+        or string.find(lowerName, "xrphan", 1, true) then
         isBoss = true
     end
 
@@ -743,29 +754,48 @@ local function makeTouchInputObj(btn, stateEnum)
         KeyCode = Enum.KeyCode.Unknown,
         Position = Vector3.new(cx, cy, 0),
         Delta = Vector3.zero,
+        IsModifierKeyDown = function() return false end,
     }
+end
+
+local function makeKeyInputObj(keyCode, stateEnum)
+    return {
+        UserInputType = Enum.UserInputType.Keyboard,
+        UserInputState = stateEnum,
+        KeyCode = keyCode,
+        Position = Vector3.zero,
+        Delta = Vector3.zero,
+        IsModifierKeyDown = function() return false end,
+    }
+end
+
+local function hasSignalConns(sig)
+    if not sig then return false end
+    if fn_getconnections then
+        local okC, conns = pcall(fn_getconnections, sig)
+        if okC and type(conns) == "table" then
+            for _, c in ipairs(conns) do
+                if c and (c.Enabled == nil or c.Enabled) then
+                    return true
+                end
+            end
+            return false
+        end
+    end
+    return fn_firesignal ~= nil
 end
 
 local function fireSignalWithConns(sig, ...)
     if not sig then return false, false end
     local args = table.pack(...)
+    if args.n == 0 and fn_firesignal then
+        if pcall(fn_firesignal, sig) then
+            return true, true
+        end
+    end
     if fn_getconnections then
         local okC, conns = pcall(fn_getconnections, sig)
         if okC and type(conns) == "table" then
-            local enabledCount = 0
-            for _, c in ipairs(conns) do
-                if c and (c.Enabled == nil or c.Enabled) then
-                    enabledCount = enabledCount + 1
-                end
-            end
-            if enabledCount == 0 then
-                return false, true
-            end
-            if fn_firesignal and args.n == 0 then
-                if pcall(fn_firesignal, sig) then
-                    return true, true
-                end
-            end
             local anyFired = false
             for _, c in ipairs(conns) do
                 if c and (c.Enabled == nil or c.Enabled) then
@@ -788,7 +818,46 @@ local function fireSignalWithConns(sig, ...)
     return false, false
 end
 
-local function triggerGuiButton(btn, includeTouchInput)
+local function fireScopedUIS(sigName, inputObj, gameProcessed)
+    if not fn_getconnections then return false end
+    local okS, sig = pcall(function() return UserInputService[sigName] end)
+    if not okS or not sig then return false end
+    local okC, conns = pcall(fn_getconnections, sig)
+    if not okC or type(conns) ~= "table" then return false end
+    local fired = false
+    for _, c in ipairs(conns) do
+        if c and (c.Enabled == nil or c.Enabled) and c.Function then
+            local srcName = ""
+            pcall(function()
+                local fenv = getfenv(c.Function)
+                local scr = fenv and rawget(fenv, "script")
+                if typeof(scr) == "Instance" then
+                    srcName = scr:GetFullName()
+                end
+            end)
+            if srcName ~= "" and (
+                string.find(srcName, "SkillBar", 1, true)
+                or string.find(srcName, "CombatHUD", 1, true)
+                or string.find(srcName, "CombatClient", 1, true)
+                or string.find(srcName, "SlotHud", 1, true)
+                or string.find(srcName, "M18_InputKeyDown", 1, true)
+                or string.find(srcName, "InputKeyUp", 1, true)
+                or string.find(srcName, "SkillPredict", 1, true)
+            ) then
+                if type(c.Fire) == "function" then
+                    task.spawn(pcall, c.Fire, c, inputObj, gameProcessed)
+                    fired = true
+                else
+                    task.spawn(pcall, c.Function, inputObj, gameProcessed)
+                    fired = true
+                end
+            end
+        end
+    end
+    return fired
+end
+
+local function triggerGuiButton(btn)
     if not isGuiVisibleOnScreen(btn) then return false end
     local fired = false
     for _, sigName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "MouseButton1Up" }) do
@@ -796,31 +865,6 @@ local function triggerGuiButton(btn, includeTouchInput)
         if okS and sig then
             local did = fireSignalWithConns(sig)
             if did then fired = true end
-        end
-    end
-    if includeTouchInput or not fired then
-        local okT, tSig = pcall(function() return btn.TouchTap end)
-        if okT and tSig then
-            local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
-            local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
-            if fireSignalWithConns(tSig, { Vector2.new(cx, cy) }) then
-                fired = true
-            end
-        end
-        local okB, bSig = pcall(function() return btn.InputBegan end)
-        if okB and bSig then
-            local inpBegin = makeTouchInputObj(btn, Enum.UserInputState.Begin)
-            if fireSignalWithConns(bSig, inpBegin, false) then
-                fired = true
-                local okE, eSig = pcall(function() return btn.InputEnded end)
-                if okE and eSig then
-                    task.delay(0.05, function()
-                        if State.unloaded then return end
-                        local inpEnd = makeTouchInputObj(btn, Enum.UserInputState.End)
-                        fireSignalWithConns(eSig, inpEnd, false)
-                    end)
-                end
-            end
         end
     end
     return fired
@@ -869,6 +913,21 @@ local function inspectSkillOrb(keyFrame, keyChar)
     if not isGuiVisibleOnScreen(keyFrame) then
         return false, "an"
     end
+    -- Also inspect SBO_SkillPipeline.CD JSON if populated
+    local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local pipe = pgui and pgui:FindFirstChild("SBO_SkillPipeline")
+    local cdVal = pipe and pipe:FindFirstChild("CD")
+    if cdVal and cdVal:IsA("StringValue") and cdVal.Value ~= "" and cdVal.Value ~= "{}" then
+        local okJ, tbl = pcall(function()
+            return game:GetService("HttpService"):JSONDecode(cdVal.Value)
+        end)
+        if okJ and type(tbl) == "table" then
+            local entry = tbl[keyChar] or tbl["Key" .. keyChar] or tbl[string.lower(keyChar)]
+            if type(entry) == "number" and entry > 0 then
+                return false, string.format("%.1fs", entry)
+            end
+        end
+    end
     for _, d in ipairs(keyFrame:GetDescendants()) do
         if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and (d.TextTransparency or 0) < 0.95 then
             local txt = string.gsub(d.Text or "", "^%s*(.-)%s*$", "%1")
@@ -885,47 +944,164 @@ local function inspectSkillOrb(keyFrame, keyChar)
     return true, "ready"
 end
 
-local function triggerSkillOrb(keyFrame)
+-- Fire pure tap signals ONLY (no InputBegan/InputEnded) so touch-hold state cannot get stuck
+local function fireGuiTapOnly(btn)
+    if not isGuiVisibleOnScreen(btn) then return false end
+    local hasAct = hasSignalConns(pcall(function() return btn.Activated end) and btn.Activated or nil)
+    local hasClick = hasSignalConns(pcall(function() return btn.MouseButton1Click end) and btn.MouseButton1Click or nil)
+    local hasTouch = hasSignalConns(pcall(function() return btn.TouchTap end) and btn.TouchTap or nil)
+    local hasDown = hasSignalConns(pcall(function() return btn.MouseButton1Down end) and btn.MouseButton1Down or nil)
+    local hasUp = hasSignalConns(pcall(function() return btn.MouseButton1Up end) and btn.MouseButton1Up or nil)
+    if not (hasAct or hasClick or hasTouch or hasDown or hasUp) then
+        return false
+    end
+
+    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
+    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
+    local sharedInp = makeTouchInputObj(btn, Enum.UserInputState.End)
+    State.skillPressPendingUntil = os.clock() + 0.08
+
+    if hasDown then
+        fireSignalWithConns(btn.MouseButton1Down)
+    end
+    task.delay(0.03, function()
+        if State.unloaded then return end
+        pcall(function()
+            if hasUp then fireSignalWithConns(btn.MouseButton1Up) end
+            if hasClick then fireSignalWithConns(btn.MouseButton1Click) end
+            if hasAct then fireSignalWithConns(btn.Activated, sharedInp, 0) end
+            if hasTouch then fireSignalWithConns(btn.TouchTap, { Vector2.new(cx, cy) }, false) end
+        end)
+    end)
+    return true
+end
+
+-- Fire paired Touch InputBegan -> delayed SAME-object InputEnded + scoped UIS.InputEnded
+local function fireGuiPairedTouch(btn)
+    if not isGuiVisibleOnScreen(btn) then return false end
+    local hasBeg = hasSignalConns(pcall(function() return btn.InputBegan end) and btn.InputBegan or nil)
+    local hasDown = hasSignalConns(pcall(function() return btn.MouseButton1Down end) and btn.MouseButton1Down or nil)
+    if not (hasBeg or hasDown) then
+        return fireGuiTapOnly(btn)
+    end
+
+    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
+    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
+    local sharedInp = makeTouchInputObj(btn, Enum.UserInputState.Begin)
+    State.skillPressPendingUntil = os.clock() + 0.14
+
+    if hasBeg then
+        fireSignalWithConns(btn.InputBegan, sharedInp, false)
+    end
+    if hasDown then
+        fireSignalWithConns(btn.MouseButton1Down)
+    end
+
+    task.delay(0.06, function()
+        if State.unloaded then return end
+        pcall(function()
+            sharedInp.UserInputState = Enum.UserInputState.End
+            local okE, eSig = pcall(function() return btn.InputEnded end)
+            if okE and eSig then
+                fireSignalWithConns(eSig, sharedInp, false)
+            end
+            fireScopedUIS("InputEnded", sharedInp, false)
+            local okU, uSig = pcall(function() return btn.MouseButton1Up end)
+            if okU and uSig then fireSignalWithConns(uSig) end
+            local okC, cSig = pcall(function() return btn.MouseButton1Click end)
+            if okC and cSig then fireSignalWithConns(cSig) end
+            local okA, aSig = pcall(function() return btn.Activated end)
+            if okA and aSig then fireSignalWithConns(aSig, sharedInp, 0) end
+            local okT, tSig = pcall(function() return btn.TouchTap end)
+            if okT and tSig then fireSignalWithConns(tSig, { Vector2.new(cx, cy) }, false) end
+        end)
+    end)
+    return true
+end
+
+local function fireScopedKeyCode(keyCode)
+    local kInp = makeKeyInputObj(keyCode, Enum.UserInputState.Begin)
+    State.skillPressPendingUntil = os.clock() + 0.14
+    local fired = fireScopedUIS("InputBegan", kInp, false)
+    if not fired then
+        State.skillPressPendingUntil = 0
+        return false
+    end
+    task.delay(0.06, function()
+        if State.unloaded then return end
+        pcall(function()
+            kInp.UserInputState = Enum.UserInputState.End
+            fireScopedUIS("InputEnded", kInp, false)
+        end)
+    end)
+    return true
+end
+
+local function triggerSkillOrb(keyFrame, methodIdx)
     if not isGuiVisibleOnScreen(keyFrame) then return false end
     local pad = keyFrame:FindFirstChild("HitPad")
-    if State.skillFlip then
-        if triggerGuiButton(keyFrame, true) then return true end
-        if pad and triggerGuiButton(pad, true) then return true end
+    if methodIdx == 1 then
+        return (pad and fireGuiTapOnly(pad)) or false
+    elseif methodIdx == 2 then
+        return fireGuiTapOnly(keyFrame)
+    elseif methodIdx == 3 then
+        if pad and fireGuiPairedTouch(pad) then return true end
+        return fireGuiPairedTouch(keyFrame)
     else
-        if pad and triggerGuiButton(pad, true) then return true end
-        if triggerGuiButton(keyFrame, true) then return true end
+        return fireScopedKeyCode(Enum.KeyCode.F)
     end
-    return false
 end
 
 local function triggerSkillSafe()
     local now = os.clock()
+    if now < State.skillPressPendingUntil or now < State.skillBackoffUntil then
+        return false
+    end
+
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local bar = pgui and pgui:FindFirstChild("SkillBarGui")
     local orbs = bar and bar:FindFirstChild("SkillOrbs")
     if orbs then
-        -- Priority 1: Always press KeyF as soon as it lights up (ready)
         local keyF = orbs:FindFirstChild("KeyF")
         if keyF then
-            local readyF = inspectSkillOrb(keyF, "F")
-            if readyF and (now - State.lastSkillTime >= 0.32) then
+            local readyF, detailF = inspectSkillOrb(keyF, "F")
+            if not readyF then
+                if detailF ~= "an" then
+                    State.skillFailCount = 0
+                    State.skillBackoffUntil = 0
+                end
+            elseif now - State.lastSkillTime >= 0.90 then
+                -- If previous attempt did NOT start cooldown after >=0.9s, rotate method safely
+                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 0.85 and (now - State.lastSkillFiredTime) <= 3.0 then
+                    State.skillFailCount = State.skillFailCount + 1
+                    State.skillMethodIdx = (State.skillMethodIdx % 4) + 1
+                    if State.skillFailCount >= 4 then
+                        State.skillBackoffUntil = now + 2.5
+                        State.skillFailCount = 0
+                        return false
+                    end
+                end
                 State.lastSkillTime = now
-                State.skillFlip = not State.skillFlip
-                if triggerSkillOrb(keyF) then
-                    State.lastSkillFiredTime = now
-                    return true
+                for step = 0, 3 do
+                    local m = ((State.skillMethodIdx - 1 + step) % 4) + 1
+                    if triggerSkillOrb(keyF, m) then
+                        State.skillMethodIdx = m
+                        State.lastSkillFiredTime = now
+                        return true
+                    end
                 end
             end
         end
-        -- Optional secondary slots G/T if actually equipped and ready
+        -- Optional secondary slots G/T if actually equipped and ready (tap-only safe)
         for _, slot in ipairs({ { name = "KeyG", key = "G", attr = "SkillSlot_G" }, { name = "KeyT", key = "T", attr = "SkillSlot_T" } }) do
             local eq = LocalPlayer:GetAttribute(slot.attr)
             if type(eq) == "string" and eq ~= "" and eq ~= "none" then
                 local kf = orbs:FindFirstChild(slot.name)
                 local lastT = State.lastSkillBySlot[slot.name] or 0
-                if kf and (now - lastT >= 0.45) and inspectSkillOrb(kf, slot.key) then
+                if kf and (now - lastT >= 0.90) and inspectSkillOrb(kf, slot.key) then
                     State.lastSkillBySlot[slot.name] = now
-                    if triggerSkillOrb(kf) then
+                    local pad = kf:FindFirstChild("HitPad")
+                    if (pad and fireGuiTapOnly(pad)) or fireGuiTapOnly(kf) then
                         State.lastSkillFiredTime = now
                         return true
                     end
@@ -938,7 +1114,7 @@ local function triggerSkillSafe()
     -- Legacy fallback only if SkillOrbs doesn't exist
     if now - State.lastSkillTime < 2.5 then return false end
     local skillBtn = findGuiButton({ "MobileSkillButton", "SkillButton" })
-    if skillBtn and triggerGuiButton(skillBtn, true) then
+    if skillBtn and triggerGuiButton(skillBtn) then
         State.lastSkillTime = now
         State.lastSkillFiredTime = now
         return true
@@ -1079,14 +1255,15 @@ local function scanLiveBosses()
     return found
 end
 
-local function findBestMob(playerPos)
+local function findBestMob(playerPos, maxDistOverride)
     local mobsFolder = workspace:FindFirstChild("Mobs")
     if not mobsFolder then return nil, false end
 
     local lv = getPlayerLevelExp()
     local allowBossSeek = Config.autoBoss and (lv >= Config.bossMinLevel)
+    local searchCap = maxDistOverride or Config.farmRange
 
-    -- 1. Priority: Live Boss when Auto Boss is enabled and Level >= bossMinLevel
+    -- 1. Priority: Live Boss ONLY when Auto Boss is enabled and Level >= bossMinLevel
     if allowBossSeek then
         local bosses = scanLiveBosses()
         if #bosses > 0 then
@@ -1099,30 +1276,36 @@ local function findBestMob(playerPos)
         end
     end
 
-    -- 2. Keep locked normal target if still alive and in range
+    -- 2. Keep locked normal target if still alive, non-Boss (unless allowBossSeek), and in range
     if State.currentTarget and isMobAliveModel(State.currentTarget) then
-        local tRoot = getMobRootAndHum(State.currentTarget)
-        if tRoot and (tRoot.Position - playerPos).Magnitude <= Config.farmRange * 1.25 then
-            local meta = resolveMobMeta(State.currentTarget, false)
-            State.targetIsBoss = meta.isBoss
-            return State.currentTarget, meta.isBoss
+        local meta = resolveMobMeta(State.currentTarget, false)
+        if not meta.isBoss or allowBossSeek then
+            local tRoot = getMobRootAndHum(State.currentTarget)
+            if tRoot and (tRoot.Position - playerPos).Magnitude <= searchCap * 1.25 then
+                State.targetIsBoss = meta.isBoss
+                return State.currentTarget, meta.isBoss
+            end
         end
     end
+    State.currentTarget = nil
 
     local filter = string.lower((Config.targetFilter or ""):match("^%s*(.-)%s*$") or "")
-    local bestMob, bestDist, bestBoss = nil, Config.farmRange, false
+    local bestMob, bestDist, bestBoss = nil, searchCap, false
     for _, mob in ipairs(mobsFolder:GetChildren()) do
         if isMobAliveModel(mob) then
             local meta = resolveMobMeta(mob, false)
-            local clean = string.lower(meta.name)
-            if filter == "" or string.find(clean, filter, 1, true) then
-                local mRoot = getMobRootAndHum(mob)
-                if mRoot then
-                    local d = (mRoot.Position - playerPos).Magnitude
-                    if d < bestDist then
-                        bestDist = d
-                        bestMob = mob
-                        bestBoss = meta.isBoss
+            -- Strictly ignore Bosses when Auto Boss is OFF or under bossMinLevel
+            if allowBossSeek or not meta.isBoss then
+                local clean = string.lower(meta.name)
+                if filter == "" or string.find(clean, filter, 1, true) then
+                    local mRoot = getMobRootAndHum(mob)
+                    if mRoot then
+                        local d = (mRoot.Position - playerPos).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestMob = mob
+                            bestBoss = meta.isBoss
+                        end
                     end
                 end
             end
@@ -1611,6 +1794,63 @@ local function stepMobVacuum(myRoot)
         or "approaching"
 end
 
+local function getBossRouteGoal(playerPos)
+    local bosses = scanLiveBosses()
+    if #bosses > 0 then
+        table.sort(bosses, function(a, b)
+            return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
+        end)
+        return bosses[1].root.Position, bosses[1].meta.name
+    end
+
+    local floor = getCurrentFloorNum()
+    if floor == 1 and KNOWN_BOSSES[1] and KNOWN_BOSSES[1].padPos then
+        return KNOWN_BOSSES[1].padPos, KNOWN_BOSSES[1].name
+    end
+
+    local now = os.clock()
+    if State.cachedMapBossPos and State.cachedMapBossFloor == floor and (now - State.cachedMapBossTs) < 10 then
+        return State.cachedMapBossPos, "Boss F" .. tostring(floor)
+    end
+
+    local foundPos = nil
+    for _, containerName in ipairs({ "NPCSpawns", "Map" }) do
+        local folder = workspace:FindFirstChild(containerName)
+        if folder then
+            for _, d in ipairs(folder:GetDescendants()) do
+                if (d:IsA("BasePart") or d:IsA("Model")) and string.find(string.lower(d.Name), "boss", 1, true) then
+                    local p = extractInteractionPos(d)
+                    if p then
+                        foundPos = p
+                        break
+                    end
+                end
+            end
+        end
+        if foundPos then break end
+    end
+
+    -- Fallback on higher floors: furthest Waypoint away from town
+    if not foundPos then
+        local bestDist = -1
+        for i = 10, 1, -1 do
+            local wp = getWaypointPart(i)
+            if wp then
+                local d = (wp.Position - playerPos).Magnitude
+                if d > bestDist then
+                    bestDist = d
+                    foundPos = wp.Position
+                end
+            end
+        end
+    end
+
+    State.cachedMapBossFloor = floor
+    State.cachedMapBossTs = now
+    State.cachedMapBossPos = foundPos
+    return foundPos, "Boss F" .. tostring(floor)
+end
+
 local function stepSafeFarm(dt)
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then
@@ -1716,10 +1956,11 @@ local function stepSafeFarm(dt)
     end
 
     local lv = getPlayerLevelExp()
-    local mob, isBoss = findBestMob(root.Position)
+    local encounterCap = (Config.farmRouteMode == "BossLine") and Config.encounterRadius or Config.farmRange
+    local mob, isBoss = findBestMob(root.Position, encounterCap)
 
-    -- If Auto Boss + enough level + no live boss seen yet + autoRoamBossPad: periodically check F1 boss pad
-    if Config.autoBoss and lv >= Config.bossMinLevel and not isBoss and Config.autoRoamBossPad then
+    -- In Circle mode only: periodically roam F1 Boss pad if Auto Boss + enough level
+    if Config.farmRouteMode ~= "BossLine" and Config.autoBoss and lv >= Config.bossMinLevel and not isBoss and Config.autoRoamBossPad then
         local now = os.clock()
         if (now - State.lastBossPadTry > 45) and (root.Position - KNOWN_BOSSES[1].padPos).Magnitude > 90 then
             State.lastBossPadTry = now
@@ -1736,7 +1977,56 @@ local function stepSafeFarm(dt)
         if State.wasSubmerged then
             surfaceAboveGround(char, root)
         end
-        if Config.moveMode == "FlyNoclip" then
+        if Config.farmRouteMode == "BossLine" then
+            local bossPos, bossName = getBossRouteGoal(root.Position)
+            if bossPos then
+                if not State.bossRouteStartPos then
+                    State.bossRouteStartPos = root.Position
+                end
+                local startAnchor = State.bossRouteStartPos
+                if (startAnchor - bossPos).Magnitude < 160 then
+                    local wpAlt = getWaypointPart(3) or getWaypointPart(1)
+                    if wpAlt and (wpAlt.Position - bossPos).Magnitude >= 160 then
+                        startAnchor = wpAlt.Position
+                    end
+                end
+
+                local destPos = bossPos + Vector3.new(0, 7, 0)
+                local arrivedRadius = (Config.autoBoss and lv >= Config.bossMinLevel) and 18 or 50
+                if State.bossRouteLeg == "ToStart" then
+                    destPos = startAnchor + Vector3.new(0, 7, 0)
+                    arrivedRadius = 35
+                end
+
+                local d = (destPos - root.Position).Magnitude
+                if d <= arrivedRadius then
+                    if State.bossRouteLeg == "ToBoss" then
+                        if Config.autoBoss and lv >= Config.bossMinLevel then
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            State.statusMsg = string.format("Cho %s respawn...", tostring(bossName))
+                        elseif (startAnchor - bossPos).Magnitude >= 160 then
+                            State.bossRouteLeg = "ToStart"
+                            State.statusMsg = "Toi Boss (bo qua) -> Quay lai duong..."
+                        else
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            State.statusMsg = "Gan Boss (tat Auto Boss) | Cho quai..."
+                        end
+                    else
+                        State.bossRouteLeg = "ToBoss"
+                        State.statusMsg = "Tiep tuc bay thang -> Boss..."
+                    end
+                else
+                    moveTowardsPoint(root, hum, destPos, nil, dt, Config.moveMode == "FlyNoclip")
+                    State.statusMsg = string.format(
+                        "%s (%.0fm) | Gap quai se dung danh",
+                        State.bossRouteLeg == "ToBoss" and ("Bay -> " .. tostring(bossName)) or "Bay -> Duong Nguoc",
+                        d
+                    )
+                end
+            else
+                State.statusMsg = "Chua thay toa do Boss tren tang nay"
+            end
+        elseif Config.moveMode == "FlyNoclip" then
             local wpNum = FIELD_SEARCH_ORDER[State.autoSearchIdx] or 3
             local wpPart = getWaypointPart(wpNum)
             if wpPart then
@@ -2752,13 +3042,15 @@ addActionCard(pInfo, "Ghi Remote Combat (10s)", "Luu DamageMob / SwordConn vao A
 end, 4)
 
 -- ---- TAB: FARM ----
-addToggleCard(pFarm, "Auto Farm Level", "Tu tim quai, ra khoi thanh va danh tu dong",
+addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, gap quai dung lai danh",
     function() return Config.autoFarm end,
     function(v)
         Config.autoFarm = v
         State.retreating = false
         State.currentTarget = nil
         if not v then
+            State.bossRouteStartPos = nil
+            State.bossRouteLeg = "ToBoss"
             if State.wasSubmerged then
                 local char, root = getCharRootHum()
                 surfaceAboveGround(char, root)
@@ -2767,9 +3059,12 @@ addToggleCard(pFarm, "Auto Farm Level", "Tu tim quai, ra khoi thanh va danh tu d
         else
             Config.fly = false
             flyPad.Visible = false
+            local _, r = getCharRootHum()
+            State.bossRouteStartPos = r and r.Position or nil
+            State.bossRouteLeg = "ToBoss"
             State.statusMsg = "Auto Farm: ON (" .. Config.hitPosMode .. ")"
         end
-        notify("Auto Farm", v and ("Bat Farm (" .. Config.hitPosMode .. ")") or "Da tat Auto Farm", 2)
+        notify("Auto Farm", v and ("Bat Farm (" .. (Config.farmRouteMode == "BossLine" and "Thang -> Boss" or "Vong WP") .. ")") or "Da tat Auto Farm", 2)
     end, 1)
 
 addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem len",
@@ -2830,26 +3125,42 @@ do
     State.gatherStatusSub = gomSub
 end
 
+addCycleCard(pFarm, "Tuyen Bay Tim Quai", "Bay thang duong den Boss hay xoay vong cac WP",
+    function() return Config.farmRouteMode == "BossLine" and "Thang -> Boss" or "Vong WP" end,
+    function()
+        Config.farmRouteMode = (Config.farmRouteMode == "BossLine") and "Circle" or "BossLine"
+        State.currentTarget = nil
+        State.bossRouteLeg = "ToBoss"
+        local _, r = getCharRootHum()
+        State.bossRouteStartPos = r and r.Position or nil
+        notify("Tuyen Farm", Config.farmRouteMode == "BossLine" and "Bay thang duong toi Boss, gap quai dung lai danh!" or "Che do xoay vong Waypoint.", 2.6)
+    end, 8, Color3.fromRGB(16, 185, 129))
+
 addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thuong",
     function() return Config.moveMode == "FlyNoclip" and "Fly+Noclip" or "Walk Thuong" end,
     function()
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
-    end, 8)
+    end, 9)
 
 do
-    local _, skillSub = addToggleCard(pFarm, "Auto Skill (Nut F)", "Tu bam nut F ngay khi sang (het hoi chieu)",
+    local _, skillSub = addToggleCard(pFarm, "Auto Skill (Nut F)", "Tu bam nut F khi sang (an toan, khong khoa cam ung)",
         function() return Config.autoSkill end,
-        function(v) Config.autoSkill = v end, 9)
+        function(v)
+            Config.autoSkill = v
+            State.skillPressPendingUntil = 0
+            State.skillFailCount = 0
+            State.skillBackoffUntil = 0
+        end, 10)
     State.skillStatusSub = skillSub
 end
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
-    function(v) Config.autoRetreat = v end, 10)
+    function(v) Config.autoRetreat = v end, 11)
 
 -- Filter Box inside Farm
 do
-    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 11)
+    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 12)
     local box = Instance.new("TextBox")
     box.Size = UDim2.fromOffset(96, 26)
     box.Position = UDim2.new(1, -106, 0.5, -13)
@@ -3265,9 +3576,11 @@ task.spawn(function()
                 else
                     local readyF, detailF = inspectSkillOrb(keyF, "F")
                     if os.clock() - State.lastSkillFiredTime < 1.1 then
-                        State.skillStatusSub.Text = "Nut F: DA BAM!"
+                        State.skillStatusSub.Text = string.format("Nut F: DA BAM (M%d)!", State.skillMethodIdx)
+                    elseif os.clock() < State.skillBackoffUntil then
+                        State.skillStatusSub.Text = string.format("Nut F: Tam nghi 2.5s (giu cam ung) | M%d", State.skillMethodIdx)
                     elseif readyF then
-                        State.skillStatusSub.Text = "Nut F: SANG (san sang bam)"
+                        State.skillStatusSub.Text = string.format("Nut F: SANG (san sang M%d)", State.skillMethodIdx)
                     elseif detailF == "an" then
                         State.skillStatusSub.Text = "Nut F: Dang an (chua rut kiem/UI)"
                     else
