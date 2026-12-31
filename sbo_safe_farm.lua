@@ -1,5 +1,5 @@
 --[[
-    monica | SBO:R Safe Hub v2.5
+    monica | SBO:R Safe Hub v2.6
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
     - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
@@ -180,6 +180,13 @@ local State = {
     nextAttackDelay = 0.40,
     lastSkillTime = 0,
     lastSkillFiredTime = 0,
+    lastSkillPoll = 0,
+    lastCdRaw = "",
+    lastCdTbl = nil,
+    cachedUisBeg = nil,
+    cachedUisEnd = nil,
+    cachedUisTs = 0,
+    lastNoclipScan = 0,
     lastSkillBySlot = {},
     skillPressPendingUntil = 0,
     skillMethodIdx = 1,
@@ -745,6 +752,9 @@ local function isGuiVisibleOnScreen(inst)
     return true
 end
 
+local DUMMY_CONN = { Disconnect = function() end }
+local DUMMY_SIGNAL = { Connect = function() return DUMMY_CONN end, Once = function() return DUMMY_CONN end }
+
 local function makeTouchInputObj(btn, stateEnum)
     local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
     local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
@@ -754,6 +764,8 @@ local function makeTouchInputObj(btn, stateEnum)
         KeyCode = Enum.KeyCode.Unknown,
         Position = Vector3.new(cx, cy, 0),
         Delta = Vector3.zero,
+        Changed = DUMMY_SIGNAL,
+        GetPropertyChangedSignal = function() return DUMMY_SIGNAL end,
         IsModifierKeyDown = function() return false end,
     }
 end
@@ -765,6 +777,8 @@ local function makeKeyInputObj(keyCode, stateEnum)
         KeyCode = keyCode,
         Position = Vector3.zero,
         Delta = Vector3.zero,
+        Changed = DUMMY_SIGNAL,
+        GetPropertyChangedSignal = function() return DUMMY_SIGNAL end,
         IsModifierKeyDown = function() return false end,
     }
 end
@@ -788,53 +802,66 @@ end
 local function fireSignalWithConns(sig, ...)
     if not sig then return false, false end
     local args = table.pack(...)
-    if args.n == 0 and fn_firesignal then
-        if pcall(fn_firesignal, sig) then
+    -- Zero-arg GUI signals are safe to dispatch natively via firesignal / c:Fire()
+    if args.n == 0 then
+        if fn_firesignal and pcall(fn_firesignal, sig) then
             return true, true
         end
+        if fn_getconnections then
+            local okC, conns = pcall(fn_getconnections, sig)
+            if okC and type(conns) == "table" then
+                local anyFired = false
+                for _, c in ipairs(conns) do
+                    if c and (c.Enabled == nil or c.Enabled) then
+                        if type(c.Fire) == "function" then
+                            task.spawn(pcall, c.Fire, c)
+                            anyFired = true
+                        elseif type(c.Function) == "function" then
+                            task.spawn(pcall, c.Function)
+                            anyFired = true
+                        end
+                    end
+                end
+                return anyFired, true
+            end
+        end
+        return false, false
     end
+
+    -- With fake Lua input tables, NEVER pass tables across native c:Fire / firesignal;
+    -- invoke the Lua callback c.Function directly inside task.spawn(pcall, ...)
     if fn_getconnections then
         local okC, conns = pcall(fn_getconnections, sig)
         if okC and type(conns) == "table" then
             local anyFired = false
             for _, c in ipairs(conns) do
-                if c and (c.Enabled == nil or c.Enabled) then
-                    if type(c.Fire) == "function" then
-                        task.spawn(pcall, c.Fire, c, table.unpack(args, 1, args.n))
-                        anyFired = true
-                    elseif c.Function then
-                        task.spawn(pcall, c.Function, table.unpack(args, 1, args.n))
-                        anyFired = true
-                    end
+                if c and (c.Enabled == nil or c.Enabled) and type(c.Function) == "function" then
+                    task.spawn(pcall, c.Function, table.unpack(args, 1, args.n))
+                    anyFired = true
                 end
             end
             return anyFired, true
         end
     end
-    if fn_firesignal then
-        local ok = pcall(fn_firesignal, sig, table.unpack(args, 1, args.n))
-        return ok, false
-    end
     return false, false
 end
 
-local function fireScopedUIS(sigName, inputObj, gameProcessed)
-    if not fn_getconnections then return false end
+local function collectScopedUisFns(sigName)
+    local out = {}
+    if not fn_getconnections then return out end
     local okS, sig = pcall(function() return UserInputService[sigName] end)
-    if not okS or not sig then return false end
+    if not okS or not sig then return out end
     local okC, conns = pcall(fn_getconnections, sig)
-    if not okC or type(conns) ~= "table" then return false end
-    local fired = false
+    if not okC or type(conns) ~= "table" then return out end
     for _, c in ipairs(conns) do
-        if c and (c.Enabled == nil or c.Enabled) and c.Function then
+        if c and (c.Enabled == nil or c.Enabled) and type(c.Function) == "function" then
             local srcName = ""
-            pcall(function()
-                local fenv = getfenv(c.Function)
-                local scr = fenv and rawget(fenv, "script")
-                if typeof(scr) == "Instance" then
-                    srcName = scr:GetFullName()
+            if type(debug) == "table" and type(debug.info) == "function" then
+                local okI, s = pcall(debug.info, c.Function, "s")
+                if okI and type(s) == "string" then
+                    srcName = s
                 end
-            end)
+            end
             if srcName ~= "" and (
                 string.find(srcName, "SkillBar", 1, true)
                 or string.find(srcName, "CombatHUD", 1, true)
@@ -844,15 +871,26 @@ local function fireScopedUIS(sigName, inputObj, gameProcessed)
                 or string.find(srcName, "InputKeyUp", 1, true)
                 or string.find(srcName, "SkillPredict", 1, true)
             ) then
-                if type(c.Fire) == "function" then
-                    task.spawn(pcall, c.Fire, c, inputObj, gameProcessed)
-                    fired = true
-                else
-                    task.spawn(pcall, c.Function, inputObj, gameProcessed)
-                    fired = true
-                end
+                table.insert(out, c.Function)
             end
         end
+    end
+    return out
+end
+
+local function fireScopedUIS(sigName, inputObj, gameProcessed)
+    local now = os.clock()
+    if (now - State.cachedUisTs) >= 15 or not State.cachedUisBeg or not State.cachedUisEnd then
+        State.cachedUisBeg = collectScopedUisFns("InputBegan")
+        State.cachedUisEnd = collectScopedUisFns("InputEnded")
+        State.cachedUisTs = now
+    end
+    local list = (sigName == "InputBegan") and State.cachedUisBeg or State.cachedUisEnd
+    if not list or #list == 0 then return false end
+    local fired = false
+    for _, fn in ipairs(list) do
+        task.spawn(pcall, fn, inputObj, gameProcessed)
+        fired = true
     end
     return fired
 end
@@ -913,16 +951,25 @@ local function inspectSkillOrb(keyFrame, keyChar)
     if not isGuiVisibleOnScreen(keyFrame) then
         return false, "an"
     end
-    -- Also inspect SBO_SkillPipeline.CD JSON if populated
+    -- Inspect SBO_SkillPipeline.CD JSON with string-change caching (no 60fps JSONDecode)
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local pipe = pgui and pgui:FindFirstChild("SBO_SkillPipeline")
     local cdVal = pipe and pipe:FindFirstChild("CD")
-    if cdVal and cdVal:IsA("StringValue") and cdVal.Value ~= "" and cdVal.Value ~= "{}" then
-        local okJ, tbl = pcall(function()
-            return game:GetService("HttpService"):JSONDecode(cdVal.Value)
-        end)
-        if okJ and type(tbl) == "table" then
-            local entry = tbl[keyChar] or tbl["Key" .. keyChar] or tbl[string.lower(keyChar)]
+    if cdVal and cdVal:IsA("StringValue") then
+        local raw = cdVal.Value
+        if raw ~= State.lastCdRaw then
+            State.lastCdRaw = raw
+            if raw ~= "" and raw ~= "{}" then
+                local okJ, tbl = pcall(function()
+                    return game:GetService("HttpService"):JSONDecode(raw)
+                end)
+                State.lastCdTbl = (okJ and type(tbl) == "table") and tbl or nil
+            else
+                State.lastCdTbl = nil
+            end
+        end
+        if State.lastCdTbl then
+            local entry = State.lastCdTbl[keyChar] or State.lastCdTbl["Key" .. keyChar] or State.lastCdTbl[string.lower(keyChar)]
             if type(entry) == "number" and entry > 0 then
                 return false, string.format("%.1fs", entry)
             end
@@ -944,57 +991,57 @@ local function inspectSkillOrb(keyFrame, keyChar)
     return true, "ready"
 end
 
--- Fire pure tap signals ONLY (no InputBegan/InputEnded) so touch-hold state cannot get stuck
+-- Fire ONE clean tap signal path only (avoid overlapping multi-signal storms)
 local function fireGuiTapOnly(btn)
     if not isGuiVisibleOnScreen(btn) then return false end
-    local hasAct = hasSignalConns(pcall(function() return btn.Activated end) and btn.Activated or nil)
-    local hasClick = hasSignalConns(pcall(function() return btn.MouseButton1Click end) and btn.MouseButton1Click or nil)
-    local hasTouch = hasSignalConns(pcall(function() return btn.TouchTap end) and btn.TouchTap or nil)
-    local hasDown = hasSignalConns(pcall(function() return btn.MouseButton1Down end) and btn.MouseButton1Down or nil)
-    local hasUp = hasSignalConns(pcall(function() return btn.MouseButton1Up end) and btn.MouseButton1Up or nil)
-    if not (hasAct or hasClick or hasTouch or hasDown or hasUp) then
-        return false
+    local okClick, clickSig = pcall(function() return btn.MouseButton1Click end)
+    if okClick and hasSignalConns(clickSig) then
+        State.skillPressPendingUntil = os.clock() + 0.08
+        return (fireSignalWithConns(clickSig))
     end
-
-    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
-    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
-    local sharedInp = makeTouchInputObj(btn, Enum.UserInputState.End)
-    State.skillPressPendingUntil = os.clock() + 0.08
-
-    if hasDown then
-        fireSignalWithConns(btn.MouseButton1Down)
+    local okDown, downSig = pcall(function() return btn.MouseButton1Down end)
+    if okDown and hasSignalConns(downSig) then
+        State.skillPressPendingUntil = os.clock() + 0.09
+        local fired = fireSignalWithConns(downSig)
+        local okUp, upSig = pcall(function() return btn.MouseButton1Up end)
+        if okUp and upSig then
+            task.delay(0.04, function()
+                if State.unloaded then return end
+                pcall(fireSignalWithConns, upSig)
+            end)
+        end
+        return fired
     end
-    task.delay(0.03, function()
-        if State.unloaded then return end
-        pcall(function()
-            if hasUp then fireSignalWithConns(btn.MouseButton1Up) end
-            if hasClick then fireSignalWithConns(btn.MouseButton1Click) end
-            if hasAct then fireSignalWithConns(btn.Activated, sharedInp, 0) end
-            if hasTouch then fireSignalWithConns(btn.TouchTap, { Vector2.new(cx, cy) }, false) end
-        end)
-    end)
-    return true
+    local okAct, actSig = pcall(function() return btn.Activated end)
+    if okAct and hasSignalConns(actSig) then
+        local sharedInp = makeTouchInputObj(btn, Enum.UserInputState.End)
+        State.skillPressPendingUntil = os.clock() + 0.08
+        return (fireSignalWithConns(actSig, sharedInp, 0))
+    end
+    local okTouch, touchSig = pcall(function() return btn.TouchTap end)
+    if okTouch and hasSignalConns(touchSig) then
+        local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
+        local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
+        State.skillPressPendingUntil = os.clock() + 0.08
+        return (fireSignalWithConns(touchSig, { Vector2.new(cx, cy) }, false))
+    end
+    return false
 end
 
--- Fire paired Touch InputBegan -> delayed SAME-object InputEnded + scoped UIS.InputEnded
+-- Fire clean paired Touch InputBegan -> delayed SAME-object InputEnded (Lua c.Function only)
 local function fireGuiPairedTouch(btn)
     if not isGuiVisibleOnScreen(btn) then return false end
-    local hasBeg = hasSignalConns(pcall(function() return btn.InputBegan end) and btn.InputBegan or nil)
-    local hasDown = hasSignalConns(pcall(function() return btn.MouseButton1Down end) and btn.MouseButton1Down or nil)
-    if not (hasBeg or hasDown) then
+    local okBeg, begSig = pcall(function() return btn.InputBegan end)
+    if not (okBeg and hasSignalConns(begSig)) then
         return fireGuiTapOnly(btn)
     end
 
-    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
-    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
     local sharedInp = makeTouchInputObj(btn, Enum.UserInputState.Begin)
     State.skillPressPendingUntil = os.clock() + 0.14
-
-    if hasBeg then
-        fireSignalWithConns(btn.InputBegan, sharedInp, false)
-    end
-    if hasDown then
-        fireSignalWithConns(btn.MouseButton1Down)
+    local fired = fireSignalWithConns(begSig, sharedInp, false)
+    if not fired then
+        State.skillPressPendingUntil = 0
+        return false
     end
 
     task.delay(0.06, function()
@@ -1005,15 +1052,6 @@ local function fireGuiPairedTouch(btn)
             if okE and eSig then
                 fireSignalWithConns(eSig, sharedInp, false)
             end
-            fireScopedUIS("InputEnded", sharedInp, false)
-            local okU, uSig = pcall(function() return btn.MouseButton1Up end)
-            if okU and uSig then fireSignalWithConns(uSig) end
-            local okC, cSig = pcall(function() return btn.MouseButton1Click end)
-            if okC and cSig then fireSignalWithConns(cSig) end
-            local okA, aSig = pcall(function() return btn.Activated end)
-            if okA and aSig then fireSignalWithConns(aSig, sharedInp, 0) end
-            local okT, tSig = pcall(function() return btn.TouchTap end)
-            if okT and tSig then fireSignalWithConns(tSig, { Vector2.new(cx, cy) }, false) end
         end)
     end)
     return true
@@ -1054,6 +1092,10 @@ end
 
 local function triggerSkillSafe()
     local now = os.clock()
+    if now - State.lastSkillPoll < 0.35 then
+        return false
+    end
+    State.lastSkillPoll = now
     if now < State.skillPressPendingUntil or now < State.skillBackoffUntil then
         return false
     end
@@ -1070,9 +1112,9 @@ local function triggerSkillSafe()
                     State.skillFailCount = 0
                     State.skillBackoffUntil = 0
                 end
-            elseif now - State.lastSkillTime >= 0.90 then
-                -- If previous attempt did NOT start cooldown after >=0.9s, rotate method safely
-                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 0.85 and (now - State.lastSkillFiredTime) <= 3.0 then
+            elseif now - State.lastSkillTime >= 1.10 then
+                -- If previous attempt did NOT start cooldown after >=1.0s, rotate method safely
+                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 1.00 and (now - State.lastSkillFiredTime) <= 3.5 then
                     State.skillFailCount = State.skillFailCount + 1
                     State.skillMethodIdx = (State.skillMethodIdx % 4) + 1
                     if State.skillFailCount >= 4 then
@@ -1087,6 +1129,7 @@ local function triggerSkillSafe()
                     if triggerSkillOrb(keyF, m) then
                         State.skillMethodIdx = m
                         State.lastSkillFiredTime = now
+                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.12)
                         return true
                     end
                 end
@@ -1098,11 +1141,12 @@ local function triggerSkillSafe()
             if type(eq) == "string" and eq ~= "" and eq ~= "none" then
                 local kf = orbs:FindFirstChild(slot.name)
                 local lastT = State.lastSkillBySlot[slot.name] or 0
-                if kf and (now - lastT >= 0.90) and inspectSkillOrb(kf, slot.key) then
+                if kf and (now - lastT >= 1.10) and inspectSkillOrb(kf, slot.key) then
                     State.lastSkillBySlot[slot.name] = now
                     local pad = kf:FindFirstChild("HitPad")
                     if (pad and fireGuiTapOnly(pad)) or fireGuiTapOnly(kf) then
                         State.lastSkillFiredTime = now
+                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.12)
                         return true
                     end
                 end
@@ -3495,7 +3539,9 @@ trackConn(RunService.Stepped:Connect(function()
     end
     local need = isNoclipNeeded()
     if need then
-        if char then
+        local nowN = os.clock()
+        if char and (not State.wasNoclip or (nowN - State.lastNoclipScan) >= 0.25) then
+            State.lastNoclipScan = nowN
             for _, p in ipairs(char:GetDescendants()) do
                 if p:IsA("BasePart") and p.CanCollide then
                     p.CanCollide = false
@@ -3505,6 +3551,7 @@ trackConn(RunService.Stepped:Connect(function()
         State.wasNoclip = true
     elseif State.wasNoclip then
         State.wasNoclip = false
+        State.lastNoclipScan = 0
         restoreCollision(char)
     end
 end))
