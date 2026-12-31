@@ -1,10 +1,10 @@
 --[[
-    SBO:R Safe Hub v1.1 (Adonis Safe Bypass + Zero-Lag Mob ESP + Legit Auto Farm)
-    Fixes in v1.1:
-      - Removed GetService("VirtualInputManager") / GetService("VirtualUser") (Adonis checkServ detects them!)
-      - Hooks Client.Kill, Client.Disconnect, Anti.Detected & Detector tables directly without breaking Adonis tamper clock threads
-      - Clear status when in Safe Zone Town ("0 Mobs nearby - Leave Town or tap To Field") + Waypoint travel helper (W1..W8)
-      - Fires MobileAttackButton (MouseButton1Down/Click/Activated/InputBegan) + Tool:Activate() safely
+    SBO:R Safe Hub v1.2 (Adonis Safe Bypass + Fly/Noclip + Integrated Fly+Noclip Auto Farm + Zero-Lag Mob ESP)
+    Upgrades in v1.2:
+      - Standalone Fly (Joystick + Camera LookVector + Up/Down buttons + adjustable speed 38/60/90/120)
+      - Safe Noclip (RunService.Stepped CanCollide=false; NEVER uses StrafingNoPhysics which Adonis detects)
+      - Auto Farm defaults to "Fly+Noclip": flies straight through walls/tables to mobs, supports Behind/Above(+6)
+      - Smart Auto-Leave-Town: if 0 mobs are loaded nearby while Auto Farm is ON, flies through field waypoints (W3..W10) until mobs stream in!
 ]]
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -25,7 +25,6 @@ while not LocalPlayer do
     LocalPlayer = Players.LocalPlayer
 end
 
--- Executor capability helpers
 local function ex(name)
     local v = nil
     pcall(function() v = env[name] end)
@@ -51,18 +50,26 @@ local fn_makefolder = ex("makefolder")
 local fn_isfolder = ex("isfolder")
 local MY_ENV = getfenv(1)
 
+local FLY_SPEED_PRESETS = { 38, 60, 90, 120 }
+local FIELD_SEARCH_ORDER = { 3, 4, 5, 6, 7, 8, 9, 10, 1, 2 }
+
 -- Config & State
 local Config = {
     espMobs = true,
     espHighlight = false,
     espMaterials = false,
     espMaxDist = 900,
+    fly = false,
+    noclip = false,
+    flySpeedIdx = 1,
+    flySpeed = 38,
     autoFarm = false,
-    moveMode = "Walk", -- "Walk" (Humanoid:MoveTo) | "Glide" (bounded CFrame)
-    glideSpeed = 26,
-    farmRange = 2500,
+    moveMode = "FlyNoclip", -- "FlyNoclip" | "Walk"
+    hitPosMode = "Behind",  -- "Behind" | "Above"
+    farmRange = 3000,
     attackRange = 8.5,
     standOffset = 5.0,
+    aboveOffset = 6.5,
     autoSkill = true,
     autoRetreat = true,
     retreatHpPct = 0.28,
@@ -81,12 +88,15 @@ local State = {
     retreating = false,
     currentTarget = nil,
     goFieldActive = false,
-    waypointIdx = 1,
+    waypointIdx = 3,
+    autoSearchIdx = 1,
+    wasNoclip = false,
+    flyUpHeld = false,
+    flyDownHeld = false,
     statusMsg = "Bypassing Adonis...",
     connections = {},
     espEntries = {},
     matEntries = {},
-    lastFarmTick = 0,
     lastAttackTime = 0,
     nextAttackDelay = 0.40,
     lastSkillTime = 0,
@@ -138,8 +148,7 @@ local function getPlayerLevelExp()
 end
 
 -- =========================================================================
--- 1. SURGICAL ADONIS BYPASS (Hooks Anti.Detected, Client.Kill, Client.Disconnect, Detectors)
---    Leaves Adonis tamper clock threads & LogService/ScriptContext connections intact!
+-- 1. SURGICAL ADONIS BYPASS (Anti.Detected, Client.Kill, Client.Disconnect, Detectors)
 -- =========================================================================
 local function runSafeAdonisBypass()
     local patched, tablesPatched = 0, 0
@@ -182,7 +191,6 @@ local function runSafeAdonisBypass()
         return false
     end
 
-    -- 1) Guard LocalPlayer.Kick from client scripts
     if fn_hookfunction and not State.kickHooked then
         local okK, oldK = pcall(fn_hookfunction, LocalPlayer.Kick, fn_newcclosure(function(self, reason, ...)
             if not fn_checkcaller() and self == LocalPlayer then
@@ -197,7 +205,6 @@ local function runSafeAdonisBypass()
         end
     end
 
-    -- 2) Single fine-yielded GC scan targeting ONLY Adonis tables (Anti, Client, Detectors)
     if fn_getgc then
         local ok, objects = pcall(fn_getgc, true)
         if ok and type(objects) == "table" then
@@ -206,7 +213,6 @@ local function runSafeAdonisBypass()
                 if i % 200 == 0 then task.wait() end
                 if State.unloaded then return end
                 if type(obj) == "table" then
-                    -- A. Adonis Detector table (namecallInstance / indexInstance / etc.)
                     local hits = 0
                     for _, dk in ipairs(detectorKeys) do
                         if rawget(obj, dk) ~= nil then hits += 1 end
@@ -221,7 +227,6 @@ local function runSafeAdonisBypass()
                         end
                     end
 
-                    -- B. Adonis Anti module table (Detected + AddDetector + Detectors)
                     if type(rawget(obj, "Detected")) == "function" and type(rawget(obj, "AddDetector")) == "function" then
                         tablesPatched += 1
                         hookNoop(rawget(obj, "Detected"), true)
@@ -235,7 +240,6 @@ local function runSafeAdonisBypass()
                         end
                     end
 
-                    -- C. Adonis Client table (Kill + Disconnect + Anti + Core)
                     if type(rawget(obj, "Kill")) == "function" and type(rawget(obj, "Disconnect")) == "function" and type(rawget(obj, "Anti")) == "table" then
                         tablesPatched += 1
                         hookNoop(rawget(obj, "Kill"), nil)
@@ -256,7 +260,6 @@ local function runSafeAdonisBypass()
     State.statusMsg = string.format("AC Ready (%d fn / %d tbl | Kick:%s)", patched, tablesPatched, State.kickHooked and "Guard" or "No")
 end
 
--- Safe Anti-AFK (no VirtualUser service creation; just micro-jump every 12 mins if farming)
 local function pulseAntiAfk()
     local now = os.clock()
     if now - State.lastAfkPulse < 720 then return end
@@ -341,7 +344,7 @@ local function attachMobEsp(model)
         hl.OutlineColor = Color3.fromRGB(255, 210, 100)
         hl.OutlineTransparency = 0.15
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Parent = model -- Keep Highlight inside target model (much safer on mobile)
+        hl.Parent = model
     end
 
     State.espEntries[model] = {
@@ -458,8 +461,24 @@ local function updateEspLabels()
 end
 
 -- =========================================================================
--- 3. SAFE LEGIT-STYLE AUTO FARM + WAYPOINT FIELD RUNNER
+-- 3. SAFE NOCLIP, FREE FLY, AND INTEGRATED FLY+NOCLIP AUTO FARM
 -- =========================================================================
+local function isNoclipNeeded()
+    if Config.noclip or Config.fly then return true end
+    if (Config.autoFarm or State.goFieldActive) and Config.moveMode == "FlyNoclip" then return true end
+    return false
+end
+
+local function restoreCollision(char)
+    if not char then return end
+    for _, name in ipairs({ "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso", "Head" }) do
+        local p = char:FindFirstChild(name)
+        if p and p:IsA("BasePart") then
+            p.CanCollide = true
+        end
+    end
+end
+
 local function findGuiButton(names)
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pgui then return nil end
@@ -584,9 +603,29 @@ local function triggerSkillSafe()
     end
 end
 
-local function moveTowardsPoint(root, hum, targetPos, facePos, dt)
+local function getWaypointPart(idx)
+    local zones = workspace:FindFirstChild("Zones")
+    local wz = zones and zones:FindFirstChild("WaypointZone" .. tostring(idx))
+    if wz then
+        local wp = wz:FindFirstChild("WaypointPart") or wz:FindFirstChildWhichIsA("BasePart")
+        if wp then return wp end
+    end
+    local wpFolder = workspace:FindFirstChild("WaypointsTeleports")
+    if wpFolder then
+        local part = wpFolder:FindFirstChild("W" .. tostring(idx))
+        if part and part:IsA("BasePart") then return part end
+    end
+    local wps = workspace:FindFirstChild("Waypoints")
+    local wpModel = wps and wps:FindFirstChild(tostring(idx))
+    if wpModel then
+        return wpModel:FindFirstChild("SpawnLocation") or wpModel:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
+local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly)
     local myPos = root.Position
-    if Config.moveMode == "Walk" then
+    if not forceFly and Config.moveMode == "Walk" then
         if os.clock() - State.lastMoveTime >= 0.25 then
             State.lastMoveTime = os.clock()
             hum:MoveTo(targetPos)
@@ -607,28 +646,48 @@ local function moveTowardsPoint(root, hum, targetPos, facePos, dt)
         end
     else
         local delta = targetPos - myPos
-        local stepDist = math.min(delta.Magnitude, Config.glideSpeed * math.min(dt, 0.08))
+        local stepDist = math.min(delta.Magnitude, Config.flySpeed * math.min(dt, 0.05))
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
         if delta.Magnitude > 0.2 then
             local nextPos = myPos + delta.Unit * stepDist
-            root.AssemblyLinearVelocity = Vector3.zero
             local lookAtPos = facePos or targetPos
             root.CFrame = CFrame.lookAt(nextPos, Vector3.new(lookAtPos.X, nextPos.Y, lookAtPos.Z))
+        else
+            local lookAtPos = facePos or (myPos + root.CFrame.LookVector)
+            root.CFrame = CFrame.lookAt(myPos, Vector3.new(lookAtPos.X, myPos.Y, lookAtPos.Z))
         end
     end
 end
 
-local function getWaypointPart(idx)
-    local wpFolder = workspace:FindFirstChild("WaypointsTeleports")
-    if wpFolder then
-        local part = wpFolder:FindFirstChild("W" .. tostring(idx))
-        if part and part:IsA("BasePart") then return part end
+local function stepManualFly(dt)
+    local char, root, hum = getCharRootHum()
+    if not char or not root or not hum or hum.Health <= 0 then return end
+    local cam = workspace.CurrentCamera
+    local moveDir = hum.MoveDirection
+    local vel = Vector3.zero
+    if cam and moveDir.Magnitude > 0.05 then
+        local flatLook = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+        local flatRight = Vector3.new(cam.CFrame.RightVector.X, 0, cam.CFrame.RightVector.Z)
+        local fUnit = (flatLook.Magnitude > 0.01) and flatLook.Unit or Vector3.new(0, 0, -1)
+        local rUnit = (flatRight.Magnitude > 0.01) and flatRight.Unit or Vector3.new(1, 0, 0)
+        local forwardAmt = moveDir:Dot(fUnit)
+        local rightAmt = moveDir:Dot(rUnit)
+        vel = cam.CFrame.LookVector * forwardAmt + cam.CFrame.RightVector * rightAmt
     end
-    local wps = workspace:FindFirstChild("Waypoints")
-    local wpModel = wps and wps:FindFirstChild(tostring(idx))
-    if wpModel then
-        return wpModel:FindFirstChild("SpawnLocation") or wpModel:FindFirstChildWhichIsA("BasePart")
+    if State.flyUpHeld then vel += Vector3.new(0, 1, 0) end
+    if State.flyDownHeld then vel += Vector3.new(0, -1, 0) end
+
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    if vel.Magnitude > 0.05 then
+        local nextPos = root.Position + vel.Unit * (Config.flySpeed * math.min(dt, 0.05))
+        local lookDir = cam and Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z) or root.CFrame.LookVector
+        if lookDir.Magnitude < 0.01 then lookDir = Vector3.new(0, 0, -1) end
+        root.CFrame = CFrame.lookAt(nextPos, nextPos + lookDir.Unit)
+    else
+        root.CFrame = CFrame.new(root.Position) * (root.CFrame - root.CFrame.Position)
     end
-    return nil
 end
 
 local function findBestMob(playerPos)
@@ -664,31 +723,31 @@ local function findBestMob(playerPos)
 end
 
 local function stepSafeFarm(dt)
-    if State.unloaded or (not Config.autoFarm and not State.goFieldActive) then return end
-    pulseAntiAfk()
-
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then
         State.currentTarget = nil
         return
     end
+    pulseAntiAfk()
 
-    -- Optional "To Field (W1)" runner
+    -- Manual "To WP" runner (uses Fly+Noclip when FlyNoclip mode is active!)
     if State.goFieldActive then
         local wpPart = getWaypointPart(State.waypointIdx)
         if wpPart then
-            local d = (wpPart.Position - root.Position).Magnitude
-            if d <= 14 then
+            local targetPos = wpPart.Position + Vector3.new(0, 4, 0)
+            local d = (targetPos - root.Position).Magnitude
+            if d <= 12 then
                 State.goFieldActive = false
+                root.AssemblyLinearVelocity = Vector3.zero
                 hum:MoveTo(root.Position)
                 State.statusMsg = "Arrived W" .. tostring(State.waypointIdx) .. "!"
             else
-                moveTowardsPoint(root, hum, wpPart.Position, nil, dt)
-                State.statusMsg = string.format("Heading to W%d (%.0fm)", State.waypointIdx, d)
+                moveTowardsPoint(root, hum, targetPos, nil, dt, Config.moveMode == "FlyNoclip")
+                State.statusMsg = string.format("Flying -> W%d (%.0fm)", State.waypointIdx, d)
             end
         else
             State.goFieldActive = false
-            State.statusMsg = "Waypoint W" .. tostring(State.waypointIdx) .. " not loaded yet"
+            State.statusMsg = "Waypoint W" .. tostring(State.waypointIdx) .. " not loaded"
         end
         return
     end
@@ -704,12 +763,14 @@ local function stepSafeFarm(dt)
         end
         if State.retreating then
             local mRoot = State.currentTarget and getMobRootAndHum(State.currentTarget)
-            if mRoot then
+            local safePos = root.Position + Vector3.new(0, 18, 0)
+            if mRoot and Config.moveMode == "Walk" then
                 local away = root.Position - mRoot.Position
                 local flat = Vector3.new(away.X, 0, away.Z)
                 local dir = (flat.Magnitude > 0.5) and flat.Unit or Vector3.new(1, 0, 0)
-                hum:MoveTo(root.Position + dir * 24)
+                safePos = root.Position + dir * 24
             end
+            moveTowardsPoint(root, hum, safePos, nil, dt, Config.moveMode == "FlyNoclip")
             State.statusMsg = string.format("Retreating HP %.0f%%...", hpPct * 100)
             return
         end
@@ -717,7 +778,26 @@ local function stepSafeFarm(dt)
 
     local mob = findBestMob(root.Position)
     if not mob then
-        State.statusMsg = "0 Mobs nearby (Leave Town / Tap To W1)"
+        -- Smart Auto-Leave-Town: fly through field waypoints until mobs stream in!
+        if Config.moveMode == "FlyNoclip" then
+            local wpNum = FIELD_SEARCH_ORDER[State.autoSearchIdx] or 3
+            local wpPart = getWaypointPart(wpNum)
+            if wpPart then
+                local searchPos = wpPart.Position + Vector3.new(0, 6, 0)
+                local d = (searchPos - root.Position).Magnitude
+                if d <= 14 then
+                    State.autoSearchIdx = (State.autoSearchIdx % #FIELD_SEARCH_ORDER) + 1
+                else
+                    moveTowardsPoint(root, hum, searchPos, nil, dt, true)
+                end
+                State.statusMsg = string.format("Scanning Field W%d (%.0fm)...", wpNum, d)
+            else
+                State.autoSearchIdx = (State.autoSearchIdx % #FIELD_SEARCH_ORDER) + 1
+                State.statusMsg = "0 Mobs nearby; checking fields..."
+            end
+        else
+            State.statusMsg = "0 Mobs nearby (Switch to Fly+Noclip!)"
+        end
         return
     end
 
@@ -732,22 +812,46 @@ local function stepSafeFarm(dt)
     local mobPos = mRoot.Position
     local myPos = root.Position
     local flatDelta = Vector3.new(mobPos.X - myPos.X, 0, mobPos.Z - myPos.Z)
-    local dist = (mobPos - myPos).Magnitude
 
-    local standPos = mobPos - mRoot.CFrame.LookVector * Config.standOffset
-    standPos = Vector3.new(standPos.X, mobPos.Y, standPos.Z)
-
-    if dist > Config.attackRange then
-        moveTowardsPoint(root, hum, standPos, mobPos, dt)
-        State.statusMsg = string.format("-> %s (%.0fm)", cleanMobName(mob.Name), dist)
+    local standPos
+    if Config.moveMode == "FlyNoclip" and Config.hitPosMode == "Above" then
+        standPos = mobPos - mRoot.CFrame.LookVector * 2.5 + Vector3.new(0, Config.aboveOffset, 0)
     else
-        if flatDelta.Magnitude > 0.2 then
-            root.CFrame = CFrame.lookAt(myPos, Vector3.new(mobPos.X, myPos.Y, mobPos.Z))
+        standPos = mobPos - mRoot.CFrame.LookVector * Config.standOffset
+        standPos = Vector3.new(standPos.X, mobPos.Y + 0.5, standPos.Z)
+    end
+
+    local distToStand = (standPos - myPos).Magnitude
+    local distToMob = (mobPos - myPos).Magnitude
+
+    if distToMob > Config.attackRange or distToStand > 3.5 then
+        moveTowardsPoint(root, hum, standPos, mobPos, dt, Config.moveMode == "FlyNoclip")
+        if distToMob <= Config.attackRange then
+            -- Attack while tightening final offset
+            local now = os.clock()
+            if now - State.lastAttackTime >= State.nextAttackDelay then
+                State.lastAttackTime = now
+                State.nextAttackDelay = 0.34 + math.random() * 0.16
+                triggerRealAttack()
+                if Config.autoSkill then triggerSkillSafe() end
+            end
         end
-        if Config.moveMode == "Walk" then
-            hum:MoveTo(myPos)
-        else
+        State.statusMsg = string.format("-> %s (%.0fm)", cleanMobName(mob.Name), distToMob)
+    else
+        if Config.moveMode == "FlyNoclip" then
             root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            local flatAim = Vector3.new(mobPos.X, standPos.Y, mobPos.Z)
+            if (flatAim - standPos).Magnitude > 0.1 then
+                root.CFrame = CFrame.lookAt(standPos, flatAim)
+            else
+                root.CFrame = CFrame.new(standPos)
+            end
+        else
+            if flatDelta.Magnitude > 0.2 then
+                root.CFrame = CFrame.lookAt(myPos, Vector3.new(mobPos.X, myPos.Y, mobPos.Z))
+            end
+            hum:MoveTo(myPos)
         end
         local now = os.clock()
         if now - State.lastAttackTime >= State.nextAttackDelay then
@@ -857,8 +961,8 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = uiParent
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 290, 0, 334)
-frame.Position = UDim2.new(0, 16, 0, 72)
+frame.Size = UDim2.new(0, 296, 0, 382)
+frame.Position = UDim2.new(0, 14, 0, 64)
 frame.BackgroundColor3 = Color3.fromRGB(19, 22, 30)
 frame.BorderSizePixel = 0
 frame.ClipsDescendants = true
@@ -879,7 +983,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -68, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "SBO:R Safe Hub v1.1"
+titleLbl.Text = "SBO:R Safe Hub v1.2"
 titleLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 13
@@ -915,7 +1019,7 @@ body.BackgroundTransparency = 1
 body.Parent = frame
 
 local statusLbl = Instance.new("TextLabel")
-statusLbl.Size = UDim2.new(1, 0, 0, 44)
+statusLbl.Size = UDim2.new(1, 0, 0, 40)
 statusLbl.BackgroundColor3 = Color3.fromRGB(26, 30, 40)
 statusLbl.TextColor3 = Color3.fromRGB(175, 215, 245)
 statusLbl.Font = Enum.Font.Code
@@ -931,8 +1035,8 @@ pad.PaddingLeft = UDim.new(0, 6)
 pad.PaddingTop = UDim.new(0, 4)
 
 local filterBox = Instance.new("TextBox")
-filterBox.Size = UDim2.new(1, 0, 0, 28)
-filterBox.Position = UDim2.new(0, 0, 0, 50)
+filterBox.Size = UDim2.new(1, 0, 0, 26)
+filterBox.Position = UDim2.new(0, 0, 0, 45)
 filterBox.BackgroundColor3 = Color3.fromRGB(30, 36, 48)
 filterBox.PlaceholderText = "Mob Filter (empty = Nearest, e.g. Boar)"
 filterBox.Text = ""
@@ -946,7 +1050,7 @@ Instance.new("UICorner", filterBox).CornerRadius = UDim.new(0, 6)
 
 local function makeBtn(text, xScale, yPos, wScale, color)
     local b = Instance.new("TextButton")
-    b.Size = UDim2.new(wScale, -3, 0, 30)
+    b.Size = UDim2.new(wScale, -3, 0, 28)
     b.Position = UDim2.new(xScale, 0, 0, yPos)
     b.BackgroundColor3 = color
     b.Text = text
@@ -958,17 +1062,67 @@ local function makeBtn(text, xScale, yPos, wScale, color)
     return b
 end
 
-local farmBtn = makeBtn("Auto Farm: OFF", 0, 86, 0.5, Color3.fromRGB(70, 78, 98))
-local moveBtn = makeBtn("Move: Safe Walk", 0.5, 86, 0.5, Color3.fromRGB(46, 118, 185))
-local espBtn = makeBtn("ESP Mobs: ON", 0, 122, 0.5, Color3.fromRGB(40, 138, 92))
-local hlBtn = makeBtn("Chams HL: OFF", 0.5, 122, 0.5, Color3.fromRGB(64, 72, 90))
-local skillBtn = makeBtn("Auto Skill: ON", 0, 158, 0.5, Color3.fromRGB(40, 138, 92))
-local retreatBtn = makeBtn("Safe Heal: ON", 0.5, 158, 0.5, Color3.fromRGB(40, 138, 92))
-local matEspBtn = makeBtn("ESP Mats: OFF", 0, 194, 0.5, Color3.fromRGB(64, 72, 90))
-local acReBtn = makeBtn("Re-Run AC Bypass", 0.5, 194, 0.5, Color3.fromRGB(42, 124, 96))
-local goFieldBtn = makeBtn("To Field (W1): OFF", 0, 230, 0.5, Color3.fromRGB(58, 86, 135))
-local nextWpBtn = makeBtn("Cycle WP: W1", 0.5, 230, 0.5, Color3.fromRGB(58, 72, 98))
-local logBtn = makeBtn("Log Combat (10s) [Optional]", 0, 266, 1.0, Color3.fromRGB(52, 58, 76))
+local farmBtn     = makeBtn("Auto Farm: OFF",      0,   78,  0.5, Color3.fromRGB(70, 78, 98))
+local moveBtn     = makeBtn("Move: Fly+Noclip",    0.5, 78,  0.5, Color3.fromRGB(150, 96, 40))
+local flyBtn      = makeBtn("Fly (Bay): OFF",      0,   111, 0.5, Color3.fromRGB(64, 72, 90))
+local noclipBtn   = makeBtn("Noclip: OFF",         0.5, 111, 0.5, Color3.fromRGB(64, 72, 90))
+local flySpdBtn   = makeBtn("Fly Spd: 38",         0,   144, 0.5, Color3.fromRGB(48, 86, 130))
+local hitPosBtn   = makeBtn("HitPos: Behind",      0.5, 144, 0.5, Color3.fromRGB(48, 86, 130))
+local espBtn      = makeBtn("ESP Mobs: ON",        0,   177, 0.5, Color3.fromRGB(40, 138, 92))
+local hlBtn       = makeBtn("Chams HL: OFF",       0.5, 177, 0.5, Color3.fromRGB(64, 72, 90))
+local skillBtn    = makeBtn("Auto Skill: ON",      0,   210, 0.5, Color3.fromRGB(40, 138, 92))
+local retreatBtn  = makeBtn("Safe Heal: ON",       0.5, 210, 0.5, Color3.fromRGB(40, 138, 92))
+local goFieldBtn  = makeBtn("Fly To W3: OFF",      0,   243, 0.5, Color3.fromRGB(58, 86, 135))
+local nextWpBtn   = makeBtn("WP: W3 (Cycle)",      0.5, 243, 0.5, Color3.fromRGB(58, 72, 98))
+local matEspBtn   = makeBtn("ESP Mats: OFF",       0,   276, 0.5, Color3.fromRGB(64, 72, 90))
+local acReBtn     = makeBtn("Re-Run AC Bypass",    0.5, 276, 0.5, Color3.fromRGB(42, 124, 96))
+local logBtn      = makeBtn("Log Combat (10s) [Optional]", 0, 309, 1.0, Color3.fromRGB(52, 58, 76))
+
+-- Floating Up/Down Fly Pads (visible only when manual Fly is ON)
+local flyPad = Instance.new("Frame")
+flyPad.Size = UDim2.new(0, 54, 0, 114)
+flyPad.Position = UDim2.new(1, -72, 0.5, -57)
+flyPad.BackgroundTransparency = 1
+flyPad.Visible = false
+flyPad.Parent = gui
+
+local flyUpBtn = Instance.new("TextButton")
+flyUpBtn.Size = UDim2.new(1, 0, 0, 52)
+flyUpBtn.BackgroundColor3 = Color3.fromRGB(36, 112, 175)
+flyUpBtn.Text = "UP"
+flyUpBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+flyUpBtn.Font = Enum.Font.GothamBold
+flyUpBtn.TextSize = 13
+flyUpBtn.Parent = flyPad
+Instance.new("UICorner", flyUpBtn).CornerRadius = UDim.new(0, 10)
+
+local flyDnBtn = Instance.new("TextButton")
+flyDnBtn.Size = UDim2.new(1, 0, 0, 52)
+flyDnBtn.Position = UDim2.new(0, 0, 0, 62)
+flyDnBtn.BackgroundColor3 = Color3.fromRGB(36, 112, 175)
+flyDnBtn.Text = "DN"
+flyDnBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+flyDnBtn.Font = Enum.Font.GothamBold
+flyDnBtn.TextSize = 13
+flyDnBtn.Parent = flyPad
+Instance.new("UICorner", flyDnBtn).CornerRadius = UDim.new(0, 10)
+
+trackConn(flyUpBtn.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+        State.flyUpHeld = true
+    end
+end))
+trackConn(flyDnBtn.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+        State.flyDownHeld = true
+    end
+end))
+trackConn(UserInputService.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+        State.flyUpHeld = false
+        State.flyDownHeld = false
+    end
+end))
 
 local function styleToggle(btn, onText, offText, val, onCol)
     btn.Text = val and onText or offText
@@ -1002,7 +1156,7 @@ end
 trackConn(minBtn.MouseButton1Click:Connect(function()
     State.minimized = not State.minimized
     body.Visible = not State.minimized
-    frame.Size = State.minimized and UDim2.new(0, 210, 0, 32) or UDim2.new(0, 290, 0, 334)
+    frame.Size = State.minimized and UDim2.new(0, 210, 0, 32) or UDim2.new(0, 296, 0, 382)
     minBtn.Text = State.minimized and "+" or "-"
 end))
 
@@ -1018,18 +1172,49 @@ trackConn(farmBtn.MouseButton1Click:Connect(function()
     State.currentTarget = nil
     State.retreating = false
     styleToggle(farmBtn, "Auto Farm: ON", "Auto Farm: OFF", Config.autoFarm, Color3.fromRGB(190, 122, 32))
-    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
+    styleToggle(goFieldBtn, "Fly To W" .. State.waypointIdx .. ": ON", "Fly To W" .. State.waypointIdx .. ": OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
     if not Config.autoFarm then
         local _, root, hum = getCharRootHum()
-        if hum and root then hum:MoveTo(root.Position) end
+        if hum and root then
+            root.AssemblyLinearVelocity = Vector3.zero
+            hum:MoveTo(root.Position)
+        end
         State.statusMsg = "Auto Farm stopped."
     end
 end))
 
 trackConn(moveBtn.MouseButton1Click:Connect(function()
-    Config.moveMode = (Config.moveMode == "Walk") and "Glide" or "Walk"
-    moveBtn.Text = (Config.moveMode == "Walk") and "Move: Safe Walk" or "Move: Safe Glide"
-    moveBtn.BackgroundColor3 = (Config.moveMode == "Walk") and Color3.fromRGB(46, 118, 185) or Color3.fromRGB(150, 96, 40)
+    Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
+    moveBtn.Text = (Config.moveMode == "FlyNoclip") and "Move: Fly+Noclip" or "Move: Safe Walk"
+    moveBtn.BackgroundColor3 = (Config.moveMode == "FlyNoclip") and Color3.fromRGB(150, 96, 40) or Color3.fromRGB(46, 118, 185)
+end))
+
+trackConn(flyBtn.MouseButton1Click:Connect(function()
+    Config.fly = not Config.fly
+    flyPad.Visible = Config.fly
+    State.flyUpHeld = false
+    State.flyDownHeld = false
+    styleToggle(flyBtn, "Fly (Bay): ON", "Fly (Bay): OFF", Config.fly, Color3.fromRGB(46, 134, 222))
+    if not Config.fly then
+        local _, root = getCharRootHum()
+        if root then root.AssemblyLinearVelocity = Vector3.zero end
+    end
+end))
+
+trackConn(noclipBtn.MouseButton1Click:Connect(function()
+    Config.noclip = not Config.noclip
+    styleToggle(noclipBtn, "Noclip: ON", "Noclip: OFF", Config.noclip, Color3.fromRGB(150, 96, 40))
+end))
+
+trackConn(flySpdBtn.MouseButton1Click:Connect(function()
+    Config.flySpeedIdx = (Config.flySpeedIdx % #FLY_SPEED_PRESETS) + 1
+    Config.flySpeed = FLY_SPEED_PRESETS[Config.flySpeedIdx]
+    flySpdBtn.Text = "Fly Spd: " .. tostring(Config.flySpeed)
+end))
+
+trackConn(hitPosBtn.MouseButton1Click:Connect(function()
+    Config.hitPosMode = (Config.hitPosMode == "Behind") and "Above" or "Behind"
+    hitPosBtn.Text = (Config.hitPosMode == "Behind") and "HitPos: Behind" or "HitPos: Above (+6)"
 end))
 
 trackConn(espBtn.MouseButton1Click:Connect(function()
@@ -1054,6 +1239,27 @@ trackConn(retreatBtn.MouseButton1Click:Connect(function()
     styleToggle(retreatBtn, "Safe Heal: ON", "Safe Heal: OFF", Config.autoRetreat)
 end))
 
+trackConn(goFieldBtn.MouseButton1Click:Connect(function()
+    State.goFieldActive = not State.goFieldActive
+    if State.goFieldActive then
+        Config.autoFarm = false
+        styleToggle(farmBtn, "Auto Farm: ON", "Auto Farm: OFF", false)
+    else
+        local _, root, hum = getCharRootHum()
+        if hum and root then
+            root.AssemblyLinearVelocity = Vector3.zero
+            hum:MoveTo(root.Position)
+        end
+    end
+    styleToggle(goFieldBtn, "Fly To W" .. State.waypointIdx .. ": ON", "Fly To W" .. State.waypointIdx .. ": OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
+end))
+
+trackConn(nextWpBtn.MouseButton1Click:Connect(function()
+    State.waypointIdx = (State.waypointIdx % 10) + 1
+    nextWpBtn.Text = "WP: W" .. tostring(State.waypointIdx) .. " (Cycle)"
+    styleToggle(goFieldBtn, "Fly To W" .. State.waypointIdx .. ": ON", "Fly To W" .. State.waypointIdx .. ": OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
+end))
+
 trackConn(matEspBtn.MouseButton1Click:Connect(function()
     Config.espMaterials = not Config.espMaterials
     styleToggle(matEspBtn, "ESP Mats: ON", "ESP Mats: OFF", Config.espMaterials, Color3.fromRGB(40, 130, 155))
@@ -1064,24 +1270,6 @@ trackConn(acReBtn.MouseButton1Click:Connect(function()
     task.spawn(runSafeAdonisBypass)
 end))
 
-trackConn(goFieldBtn.MouseButton1Click:Connect(function()
-    State.goFieldActive = not State.goFieldActive
-    if State.goFieldActive then
-        Config.autoFarm = false
-        styleToggle(farmBtn, "Auto Farm: ON", "Auto Farm: OFF", false)
-    else
-        local _, root, hum = getCharRootHum()
-        if hum and root then hum:MoveTo(root.Position) end
-    end
-    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
-end))
-
-trackConn(nextWpBtn.MouseButton1Click:Connect(function()
-    State.waypointIdx = (State.waypointIdx % 8) + 1
-    nextWpBtn.Text = "Cycle WP: W" .. tostring(State.waypointIdx)
-    styleToggle(goFieldBtn, "To Field (W" .. State.waypointIdx .. "): ON", "To Field (W" .. State.waypointIdx .. "): OFF", State.goFieldActive, Color3.fromRGB(46, 134, 222))
-end))
-
 trackConn(logBtn.MouseButton1Click:Connect(function()
     task.spawn(runCombatRemoteCapture10s)
 end))
@@ -1090,11 +1278,14 @@ local function cleanup()
     if State.unloaded then return end
     State.unloaded = true
     Config.autoFarm = false
+    Config.fly = false
+    Config.noclip = false
     State.goFieldActive = false
     Config.espMobs = false
     Config.espMaterials = false
     State.combatLogging = false
 
+    restoreCollision(LocalPlayer.Character)
     for m in pairs(State.espEntries) do destroyMobEsp(m) end
     clearMaterialEsp()
 
@@ -1123,7 +1314,7 @@ env.__SBOR_SAFE_CLEANUP = cleanup
 trackConn(closeBtn.MouseButton1Click:Connect(cleanup))
 
 -- =========================================================================
--- 6. STARTUP & LIGHTWEIGHT LOOPS (Zero-Lag)
+-- 6. STARTUP, SAFE NOCLIP STEPPED & FLY/FARM HEARTBEAT
 -- =========================================================================
 task.spawn(function()
     runSafeAdonisBypass()
@@ -1132,16 +1323,40 @@ task.spawn(function()
     refreshAllMobEsp()
 end)
 
-trackConn(RunService.Heartbeat:Connect(function()
-    if (not Config.autoFarm and not State.goFieldActive) or not State.acBypassed then return end
-    local now = os.clock()
-    local interval = (Config.moveMode == "Glide") and 0.02 or 0.08
-    local elapsed = now - State.lastFarmTick
-    if elapsed < interval then return end
-    State.lastFarmTick = now
-    pcall(stepSafeFarm, math.min(elapsed, 0.1))
+-- Safe Noclip via CanCollide=false on Stepped (never uses StrafingNoPhysics!)
+trackConn(RunService.Stepped:Connect(function()
+    if State.unloaded then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    if isNoclipNeeded() then
+        State.wasNoclip = true
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    elseif State.wasNoclip then
+        State.wasNoclip = false
+        restoreCollision(char)
+    end
 end))
 
+-- Unified smooth Heartbeat for Fly & Auto Farm
+local prevTick = os.clock()
+trackConn(RunService.Heartbeat:Connect(function()
+    if not State.acBypassed then return end
+    local now = os.clock()
+    local dt = math.min(now - prevTick, 0.08)
+    prevTick = now
+
+    if Config.autoFarm or State.goFieldActive then
+        pcall(stepSafeFarm, dt)
+    elseif Config.fly then
+        pcall(stepManualFly, dt)
+    end
+end))
+
+-- Lightweight ~4 Hz loop for ESP distances & UI status
 task.spawn(function()
     local tickNum = 0
     while not State.unloaded do
