@@ -1,8 +1,9 @@
 --[[
-    monica | SBO:R Safe Hub v2.1
+    monica | SBO:R Safe Hub v2.3
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
     - Auto Farm styles: Behind (backstab) & Underground (supine lying-on-back aiming sword up at mob)
+    - Mob Gather (Experimental): Vacuum (NetOwner CFrame pull) & AggroLure (server-safe cluster + underground cleave)
     - Safe Move Speed assist (MoveDirection CFrame assist; never touches Humanoid.WalkSpeed)
     - Boss Scanner & Auto Boss by Player Level (Floor 1 Fierce Bulbous Bull pad + IsBoss detection)
     - Real Mob Name & Level resolver via Camera.HBGuis / Config + Zero-Lag ESP + Fly + Safe Noclip
@@ -43,6 +44,9 @@ local fn_gethui = ex("gethui")
 local fn_getgc = ex("getgc")
 local fn_hookfunction = ex("hookfunction")
 local fn_newcclosure = ex("newcclosure") or function(f) return f end
+local fn_setsimulationradius = ex("setsimulationradius")
+local fn_sethiddenproperty = ex("sethiddenproperty")
+local fn_isnetworkowner = ex("isnetworkowner")
 local fn_checkcaller = ex("checkcaller") or function() return false end
 local fn_iscclosure = ex("iscclosure")
 local fn_getinfo = ex("getinfo") or (debug and debug.getinfo) or nil
@@ -111,6 +115,12 @@ local Config = {
     resumeHpPct = 0.70,
     targetFilter = "",
 
+    -- Mob Gather (Experimental)
+    gomQuai = false,
+    gomMode = "Vacuum",       -- "Vacuum" | "AggroLure"
+    gomRadius = 70,
+    gomMaxMobs = 8,
+
     -- Boss
     autoBoss = false,
     bossMinLevel = 5,
@@ -140,6 +150,25 @@ local State = {
     wasNoclip = false,
     wasSubmerged = false,
     activeSupineCF = nil,
+    gatherAnchor = nil,
+    gatherHeldParts = {},
+    gatherMobCache = {},
+    gatherLastSimTry = 0,
+    gatherStatusSub = nil,
+    gatherStats = {
+        total = 0,
+        owned = 0,
+        unknownOwner = true,
+        simOk = false,
+        phase = "idle",
+    },
+    lureBatch = {},
+    lureIdx = 1,
+    lureStepUntil = 0,
+    lureCenter = nil,
+    lurePhase = "lure",
+    lureCleaveUntil = 0,
+    lureConvergeUntil = nil,
     flyUpHeld = false,
     flyDownHeld = false,
     statusMsg = "Bypassing Adonis...",
@@ -622,6 +651,9 @@ end
 local function isNoclipNeeded()
     if Config.noclip or Config.fly then return true end
     if (Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
+        return true
+    end
+    if Config.autoFarm and Config.gomQuai and Config.gomMode == "AggroLure" then
         return true
     end
     if State.goShopActive then return true end
@@ -1237,6 +1269,224 @@ local function resolveShopTargetPos(entry, rootPos)
     return entry.pos
 end
 
+-- =========================================================================
+-- 5C. MOB GATHER (GOM QUAI - VACUUM & AGGRO LURE)
+-- =========================================================================
+local function boostSimRadiusSafe()
+    local now = os.clock()
+    if now - State.gatherLastSimTry < 1.25 then
+        return State.gatherStats.simOk
+    end
+    State.gatherLastSimTry = now
+    local ok = false
+    if fn_setsimulationradius then
+        local s = pcall(fn_setsimulationradius, math.huge, math.huge)
+        if s then ok = true end
+    end
+    if fn_sethiddenproperty then
+        local s1 = pcall(fn_sethiddenproperty, LocalPlayer, "MaximumSimulationRadius", math.huge)
+        local s2 = pcall(fn_sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
+        if s1 or s2 then ok = true end
+    end
+    State.gatherStats.simOk = ok
+    return ok
+end
+
+local function checkMobNetOwner(part)
+    if not part or not part.Parent then return nil end
+    if fn_isnetworkowner then
+        local ok, owned = pcall(fn_isnetworkowner, part)
+        if ok and type(owned) == "boolean" then
+            return owned
+        end
+    end
+    local okAge, age = pcall(function() return part.ReceiveAge end)
+    if okAge and type(age) == "number" then
+        return age <= 0.05
+    end
+    return nil
+end
+
+local function cacheAndDisableMobCollision(mob)
+    local saved = State.gatherMobCache[mob]
+    if not saved then
+        saved = {}
+        State.gatherMobCache[mob] = saved
+    end
+    for _, desc in ipairs(mob:GetDescendants()) do
+        if desc:IsA("BasePart") then
+            if saved[desc] == nil then
+                saved[desc] = desc.CanCollide
+            end
+            if desc.CanCollide then
+                desc.CanCollide = false
+            end
+        end
+    end
+end
+
+local function releaseGatheredMob(mob)
+    local saved = State.gatherMobCache[mob]
+    if saved then
+        for part, orig in pairs(saved) do
+            if part and part.Parent and part:IsA("BasePart") then
+                pcall(function() part.CanCollide = orig end)
+            end
+        end
+        State.gatherMobCache[mob] = nil
+    end
+end
+
+local function resetLureBatch()
+    table.clear(State.lureBatch)
+    State.lureIdx = 1
+    State.lureStepUntil = 0
+    State.lureCenter = nil
+    State.lurePhase = "lure"
+    State.lureCleaveUntil = 0
+    State.lureConvergeUntil = nil
+end
+
+local function clearGatherState()
+    table.clear(State.gatherHeldParts)
+    State.gatherAnchor = nil
+    for mob, _ in pairs(State.gatherMobCache) do
+        releaseGatheredMob(mob)
+    end
+    resetLureBatch()
+    State.gatherStats.total = 0
+    State.gatherStats.owned = 0
+    State.gatherStats.unknownOwner = true
+    State.gatherStats.phase = "idle"
+end
+
+local function collectGatherMobs(originPos, radius, maxCount)
+    local mobsFolder = workspace:FindFirstChild("Mobs")
+    if not mobsFolder or not originPos then return {} end
+
+    local filter = string.lower((Config.targetFilter or ""):match("^%s*(.-)%s*$") or "")
+    local list = {}
+    for _, mob in ipairs(mobsFolder:GetChildren()) do
+        if isMobAliveModel(mob) then
+            local meta = resolveMobMeta(mob, false)
+            if not meta.isBoss then
+                local clean = string.lower(meta.name)
+                if filter == "" or string.find(clean, filter, 1, true) then
+                    local mRoot, mHum = getMobRootAndHum(mob)
+                    if mRoot and mHum and not mRoot.Anchored then
+                        local d = (mRoot.Position - originPos).Magnitude
+                        if d <= radius then
+                            table.insert(list, { mob = mob, root = mRoot, hum = mHum, dist = d })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    if maxCount and #list > maxCount then
+        local trimmed = {}
+        for i = 1, maxCount do
+            trimmed[i] = list[i]
+        end
+        return trimmed
+    end
+    return list
+end
+
+local function stepMobVacuum(myRoot)
+    if not myRoot then
+        table.clear(State.gatherHeldParts)
+        return
+    end
+
+    boostSimRadiusSafe()
+
+    local anchor = State.gatherAnchor
+    if not Config.autoFarm then
+        local flatLook = Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z)
+        local dir = (flatLook.Magnitude > 0.05) and flatLook.Unit or Vector3.new(0, 0, -1)
+        if not anchor or (anchor - myRoot.Position).Magnitude > math.max(22, Config.gomRadius * 0.45) then
+            anchor = myRoot.Position + dir * 7.5
+            State.gatherAnchor = anchor
+        end
+    else
+        local keepAnchor = false
+        if anchor and (anchor - myRoot.Position).Magnitude <= Config.farmRange * 1.1 then
+            local nearOld = collectGatherMobs(anchor, Config.gomRadius, 1)
+            if #nearOld > 0 then
+                keepAnchor = true
+            end
+        end
+        if not keepAnchor then
+            local nearest = collectGatherMobs(myRoot.Position, Config.farmRange, 1)
+            if #nearest > 0 then
+                anchor = nearest[1].root.Position
+                State.gatherAnchor = anchor
+            else
+                anchor = nil
+                State.gatherAnchor = nil
+            end
+        end
+    end
+
+    if not anchor then
+        table.clear(State.gatherHeldParts)
+        for mob, _ in pairs(State.gatherMobCache) do
+            releaseGatheredMob(mob)
+        end
+        State.gatherStats.total = 0
+        State.gatherStats.owned = 0
+        State.gatherStats.phase = "no mobs"
+        return
+    end
+
+    local pack = collectGatherMobs(anchor, Config.gomRadius, Config.gomMaxMobs)
+    local distPlayerToAnchor = (myRoot.Position - anchor).Magnitude
+    local pullReach = math.max(Config.gomRadius + 85, 160)
+
+    local activeMap = {}
+    local newHeld = {}
+    local ownedCount, knownCount = 0, 0
+
+    for i, item in ipairs(pack) do
+        activeMap[item.mob] = true
+        local own = checkMobNetOwner(item.root)
+        if own ~= nil then
+            knownCount = knownCount + 1
+            if own then
+                ownedCount = ownedCount + 1
+            end
+        end
+
+        if distPlayerToAnchor <= pullReach then
+            cacheAndDisableMobCollision(item.mob)
+            local angle = (i - 1) * 2.399963
+            local r = (i == 1) and 0 or 0.55
+            local slotPos = anchor + Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
+            local targetCF = CFrame.new(slotPos)
+            item.root.AssemblyLinearVelocity = Vector3.zero
+            item.root.AssemblyAngularVelocity = Vector3.zero
+            item.root.CFrame = targetCF
+            table.insert(newHeld, { mob = item.mob, root = item.root, cf = targetCF })
+        end
+    end
+
+    for cachedMob, _ in pairs(State.gatherMobCache) do
+        if not activeMap[cachedMob] or not isMobAliveModel(cachedMob) then
+            releaseGatheredMob(cachedMob)
+        end
+    end
+
+    State.gatherHeldParts = newHeld
+    State.gatherStats.total = #pack
+    State.gatherStats.owned = ownedCount
+    State.gatherStats.unknownOwner = (knownCount == 0)
+    State.gatherStats.phase = (distPlayerToAnchor <= pullReach)
+        and (#pack > 0 and "pulling" or "empty")
+        or "approaching"
+end
+
 local function stepSafeFarm(dt)
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then
@@ -1292,6 +1542,7 @@ local function stepSafeFarm(dt)
         local hpPct = hum.Health / math.max(1, hum.MaxHealth)
         if not State.retreating and hpPct <= Config.retreatHpPct then
             State.retreating = true
+            clearGatherState()
             local potBtn = findGuiButton({ "MobileConsumeButton" })
             if potBtn then triggerGuiButton(potBtn) end
         elseif State.retreating and hpPct >= Config.resumeHpPct then
@@ -1393,7 +1644,105 @@ local function stepSafeFarm(dt)
     local meta = resolveMobMeta(mob, false)
     ensureWeaponDrawn(char)
 
-    local mobPos = mRoot.Position
+    -- Mode 2: Server-Safe Aggro Lure + Underground Cleave (non-Boss only)
+    if Config.gomQuai and Config.gomMode == "AggroLure" and not meta.isBoss then
+        local now = os.clock()
+        if State.lurePhase == "lure" then
+            if #State.lureBatch == 0 then
+                local seed = mRoot.Position
+                local pack = collectGatherMobs(seed, Config.gomRadius, 5)
+                for _, it in ipairs(pack) do
+                    table.insert(State.lureBatch, it.mob)
+                end
+                State.lureIdx = 1
+                State.lureStepUntil = now + 1.15
+                State.lureCenter = seed
+                State.gatherStats.total = #State.lureBatch
+            end
+
+            while State.lureIdx <= #State.lureBatch do
+                local lm = State.lureBatch[State.lureIdx]
+                local lr = lm and isMobAliveModel(lm) and getMobRootAndHum(lm)
+                if lr then
+                    local pokePos = lr.Position + Vector3.new(0, 2.2, 0)
+                    local dPoke = (pokePos - root.Position).Magnitude
+                    State.activeSupineCF = nil
+                    hum.AutoRotate = true
+                    State.gatherStats.phase = string.format("lure %d/%d", State.lureIdx, #State.lureBatch)
+                    State.statusMsg = string.format("Du Quai %d/%d (%.0fm)", State.lureIdx, #State.lureBatch, dPoke)
+                    if dPoke <= 8.5 then
+                        if now - State.lastAttackTime >= 0.30 then
+                            State.lastAttackTime = now
+                            triggerRealAttack(hum)
+                        end
+                        if now >= State.lureStepUntil - 0.85 then
+                            State.lureIdx = State.lureIdx + 1
+                            State.lureStepUntil = now + 1.15
+                        else
+                            moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true, math.max(Config.flySpeed, 85))
+                        end
+                    elseif now >= State.lureStepUntil then
+                        State.lureIdx = State.lureIdx + 1
+                        State.lureStepUntil = now + 1.15
+                    else
+                        moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true, math.max(Config.flySpeed, 85))
+                    end
+                    return
+                else
+                    State.lureIdx = State.lureIdx + 1
+                    State.lureStepUntil = now + 1.15
+                end
+            end
+
+            local center = State.lureCenter or mRoot.Position
+            if not State.lureConvergeUntil then
+                State.lureConvergeUntil = now + 0.70
+            end
+            if now < State.lureConvergeUntil then
+                State.activeSupineCF = nil
+                hum.AutoRotate = true
+                State.gatherStats.phase = "converging"
+                State.statusMsg = "Gom quai vao tam..."
+                moveTowardsPoint(root, hum, center + Vector3.new(0, 2.5, 0), center, dt, true, math.max(Config.flySpeed, 85))
+                return
+            end
+            State.lureConvergeUntil = nil
+            State.lurePhase = "cleave"
+            State.lureCleaveUntil = now + 5.5
+            State.gatherAnchor = center
+        end
+
+        if State.lurePhase == "cleave" then
+            local sumPos = Vector3.zero
+            local aliveInPack = 0
+            local minY = math.huge
+            local centerRef = State.lureCenter or mRoot.Position
+            for _, lm in ipairs(State.lureBatch) do
+                if isMobAliveModel(lm) then
+                    local lr = getMobRootAndHum(lm)
+                    if lr and (lr.Position - centerRef).Magnitude <= 26 then
+                        sumPos = sumPos + lr.Position
+                        if lr.Position.Y < minY then minY = lr.Position.Y end
+                        aliveInPack = aliveInPack + 1
+                    end
+                end
+            end
+
+            if aliveInPack == 0 or now >= State.lureCleaveUntil then
+                resetLureBatch()
+                State.gatherAnchor = nil
+                State.activeSupineCF = nil
+                return
+            end
+
+            local centroid = Vector3.new(sumPos.X / aliveInPack, minY, sumPos.Z / aliveInPack)
+            State.gatherStats.total = aliveInPack
+            State.gatherStats.phase = string.format("cleave x%d", aliveInPack)
+            mRoot = { Position = centroid, CFrame = CFrame.new(centroid) }
+        end
+    end
+
+    local mobPos = (Config.gomQuai and Config.gomMode == "Vacuum" and not meta.isBoss and State.gatherAnchor) or mRoot.Position
     local myPos = root.Position
     local flatDelta = Vector3.new(mobPos.X - myPos.X, 0, mobPos.Z - myPos.Z)
 
@@ -2321,23 +2670,59 @@ addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.
     function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
     function() Config.underDepth = math.min(8.0, Config.underDepth + 0.5) end, 3)
 
+addToggleCard(pFarm, "Gom Quai (Thu Nghiem)", "Gom quai quanh 1 diem roi chui xuong dat chem",
+    function() return Config.gomQuai end,
+    function(v)
+        Config.gomQuai = v
+        if not v then
+            clearGatherState()
+            notify("Gom Quai", "Da tat Gom Quai & khoi phuc va cham quai.", 2)
+        else
+            resetLureBatch()
+            notify("Gom Quai", "Bat (" .. (Config.gomMode == "Vacuum" and "Hut NetOwner" or "Du Quai Aggro") .. ") ban kinh " .. Config.gomRadius .. "m", 2.8)
+        end
+    end, 4)
+
+addCycleCard(pFarm, "Kieu Gom Quai", "Hut (Net) / Du Quai (neu Server khoa NetOwner)",
+    function() return Config.gomMode == "Vacuum" and "Hut (Net)" or "Du Quai" end,
+    function()
+        clearGatherState()
+        if Config.gomMode == "Vacuum" then
+            Config.gomMode = "AggroLure"
+            notify("Kieu Gom", "Du Quai (Aggro): bay cham quai de du vao 1 cho (chay that tren Server).", 3)
+        else
+            Config.gomMode = "Vacuum"
+            notify("Kieu Gom", "Hut (Net): keo CFrame quai ve 1 diem (can Server cho NetOwner).", 3)
+        end
+    end, 5, Color3.fromRGB(14, 165, 233))
+
+addStepperCard(pFarm, "Ban Kinh Gom Quai", "Tam gom quai xung quanh diem neo (30 - 150m)",
+    function() return string.format("%dm", Config.gomRadius) end,
+    function() Config.gomRadius = math.max(30, Config.gomRadius - 10) end,
+    function() Config.gomRadius = math.min(150, Config.gomRadius + 10) end, 6)
+
+do
+    local _, _, gomSub = makeCardBase(pFarm, "Trang Thai Gom Quai", "Cho bat Gom Quai...", 44, 7)
+    State.gatherStatusSub = gomSub
+end
+
 addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thuong",
     function() return Config.moveMode == "FlyNoclip" and "Fly+Noclip" or "Walk Thuong" end,
     function()
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
-    end, 4)
+    end, 8)
 
 addToggleCard(pFarm, "Auto Skill (F / G / T)", "Tu dung ky nang khi het hoi chieu",
     function() return Config.autoSkill end,
-    function(v) Config.autoSkill = v end, 5)
+    function(v) Config.autoSkill = v end, 9)
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
-    function(v) Config.autoRetreat = v end, 6)
+    function(v) Config.autoRetreat = v end, 10)
 
 -- Filter Box inside Farm
 do
-    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 7)
+    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 11)
     local box = Instance.new("TextBox")
     box.Size = UDim2.fromOffset(96, 26)
     box.Position = UDim2.new(1, -106, 0.5, -13)
@@ -2610,6 +2995,8 @@ local function cleanup()
     State.unloaded = true
     State.activeSupineCF = nil
     Config.autoFarm = false
+    Config.gomQuai = false
+    clearGatherState()
     Config.autoBoss = false
     Config.fly = false
     Config.noclip = false
@@ -2653,6 +3040,16 @@ end))
 trackConn(RunService.Stepped:Connect(function()
     if State.unloaded then return end
     local char, root = getCharRootHum()
+    if Config.gomQuai and Config.gomMode == "Vacuum" and not State.retreating and not State.targetIsBoss then
+        for _, item in ipairs(State.gatherHeldParts) do
+            local mRoot = item.root
+            if mRoot and mRoot.Parent and not mRoot.Anchored and isMobAliveModel(item.mob) then
+                mRoot.AssemblyLinearVelocity = Vector3.zero
+                mRoot.AssemblyAngularVelocity = Vector3.zero
+                mRoot.CFrame = item.cf
+            end
+        end
+    end
     if State.activeSupineCF and root and Config.autoFarm and Config.hitPosMode == "Underground" and not State.retreating then
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
@@ -2674,9 +3071,13 @@ trackConn(RunService.Stepped:Connect(function()
     end
 end))
 
--- Main Heartbeat (Fly, Safe Speed, Auto Farm / Boss)
+-- Main Heartbeat (Fly, Safe Speed, Auto Farm / Boss, Mob Gather)
 trackConn(RunService.Heartbeat:Connect(function(dt)
     if State.unloaded then return end
+    local _, root = getCharRootHum()
+    if Config.gomQuai and Config.gomMode == "Vacuum" and not Config.fly and not State.retreating and not State.goFieldActive and not State.goBossPadActive and not State.goShopActive and not State.targetIsBoss then
+        stepMobVacuum(root)
+    end
     if Config.fly then
         stepManualFly(dt)
     elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive then
@@ -2703,7 +3104,7 @@ task.spawn(function()
             end
         end
         local lv, exp = getPlayerLevelExp()
-        local char, _, hum = getCharRootHum()
+        local char, root, hum = getCharRootHum()
         local hpTxt = (hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth))) or "--"
         local modeTag = Config.autoFarm and (Config.hitPosMode == "Underground" and "Farm:Under" or "Farm:Behind") or (Config.fly and "Fly" or "Idle")
 
@@ -2712,6 +3113,18 @@ task.spawn(function()
         infoSummarySub.Text = string.format("Bypass: %s (%d fn / %d tbl | Kick:%s)", State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
         infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai gan: %d | Boss: %d", lv, exp, hpTxt, mobCount, bossCount)
         bossDumpSub.Text = string.format("F1 Fierce Bull (1519,-2421) | Live Boss: %d | Can Lv.%d", bossCount, Config.bossMinLevel)
+        if State.gatherStatusSub then
+            if not Config.gomQuai then
+                State.gatherStatusSub.Text = string.format("Tat | Kieu: %s (%dm)", Config.gomMode == "Vacuum" and "Hut Net" or "Du Quai", Config.gomRadius)
+            elseif Config.gomMode == "AggroLure" then
+                State.gatherStatusSub.Text = string.format("Du Quai: %s (%d con)", State.gatherStats.phase, State.gatherStats.total)
+            else
+                local gs = State.gatherStats
+                local netTxt = gs.unknownOwner and "Net:?" or string.format("Net:%d/%d", gs.owned, gs.total)
+                local warnTxt = (not gs.unknownOwner and gs.total > 0 and gs.owned == 0) and " [Server lock -> thu Du Quai]" or ""
+                State.gatherStatusSub.Text = string.format("Hut: %d con (%s) | %s%s", gs.total, gs.phase, netTxt, warnTxt)
+            end
+        end
         if State.shopSummarySub then
             local selShop = State.shopTargets[State.shopIdx]
             local sDist = (selShop and root) and string.format("%.0fm", (selShop.pos - root.Position).Magnitude) or "--"
