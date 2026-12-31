@@ -104,6 +104,10 @@ local State = {
     oldFireServer = nil,
     oldInvokeServer = nil,
     oldUnreliableFireServer = nil,
+    dirtyEntities = false,
+    dirtyBrief = false,
+    recentInteractions = {},
+    staticLogicLines = {},
     remoteQueue = {},
     interactionQueue = {},
     remoteSummary = {},      -- [key] = { dir, path, class, method, count, callers, lastArgs, firstSeen, lastSeen }
@@ -116,6 +120,7 @@ local State = {
         entitiesFound = 0,
         scriptsFound = 0,
         gcHits = 0,
+        decompiled = 0,
     },
     startTime = os.clock(),
     dumpDir = nil,
@@ -858,6 +863,7 @@ local function enqueueRemoteEvent(dir, remoteInst, method, caller, rawArgs, argC
 
     table.insert(State.remoteQueue, record)
     State.stats.remotesLogged += 1
+    State.dirtyBrief = true
 
     local key = dir .. "|" .. path .. "|" .. method
     local sum = State.remoteSummary[key]
@@ -1263,15 +1269,43 @@ local function runAcBypass(statusCb)
     end
 end
 
--- 6. Gameplay Interaction Logger (Prompts, Tools, Character States, UI opens)
+-- 6. Gameplay Interaction Logger (Prompts, Clicks, Tools, Animations, Character States, UI opens)
+local hookedTools = setmetatable({}, { __mode = "k" })
+local hookedClicks = setmetatable({}, { __mode = "k" })
+local hookedGuis = setmetatable({}, { __mode = "k" })
+
 local function logInteraction(kind, detail)
     if State.unloaded then return end
-    table.insert(State.interactionQueue, {
+    local rec = {
         t = formatClock(),
         kind = kind,
         detail = sanitizeValue(detail, 0, {}),
-    })
+    }
+    table.insert(State.interactionQueue, rec)
+    table.insert(State.recentInteractions, rec)
+    if #State.recentInteractions > 25 then
+        table.remove(State.recentInteractions, 1)
+    end
     State.stats.interactionsLogged += 1
+    State.dirtyBrief = true
+end
+
+local function watchClickDetector(cd)
+    if hookedClicks[cd] then return end
+    hookedClicks[cd] = true
+    trackConn(cd.MouseClick:Connect(function(player)
+        if player == LocalPlayer then
+            logInteraction("ClickDetector", { path = safeFullName(cd) })
+        end
+    end))
+end
+
+local function watchScreenGui(sg)
+    if hookedGuis[sg] then return end
+    hookedGuis[sg] = true
+    trackConn(sg:GetPropertyChangedSignal("Enabled"):Connect(function()
+        logInteraction("GuiToggled", { name = sg.Name, enabled = sg.Enabled })
+    end))
 end
 
 local function installInteractionWatchers()
@@ -1281,11 +1315,37 @@ local function installInteractionWatchers()
         end
     end))
 
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ClickDetector") then
+            watchClickDetector(inst)
+        end
+    end
+    trackConn(workspace.DescendantAdded:Connect(function(inst)
+        if State.unloaded then return end
+        if inst:IsA("ClickDetector") then
+            watchClickDetector(inst)
+            State.dirtyEntities = true
+        elseif inst:IsA("Humanoid") or inst:IsA("ProximityPrompt") then
+            State.dirtyEntities = true
+        end
+    end))
+
     local function bindCharacter(char)
         if not char then return end
+        local function bindTool(t)
+            if hookedTools[t] then return end
+            hookedTools[t] = true
+            trackConn(t.Activated:Connect(function()
+                logInteraction("ToolActivated", { name = t.Name })
+            end))
+        end
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA("Tool") then bindTool(c) end
+        end
         trackConn(char.ChildAdded:Connect(function(child)
             if child:IsA("Tool") then
                 logInteraction("ToolEquipped", { name = child.Name, attrs = child:GetAttributes() })
+                bindTool(child)
             elseif not child:IsA("BasePart") and not child:IsA("Accessory") and not child:IsA("CharacterAppearance") then
                 logInteraction("CharacterChildAdded", { name = child.Name, class = child.ClassName })
             end
@@ -1293,6 +1353,20 @@ local function installInteractionWatchers()
         trackConn(char.AttributeChanged:Connect(function(attr)
             logInteraction("CharacterAttrChanged", { attr = attr, value = char:GetAttribute(attr) })
         end))
+
+        local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+        if hum then
+            local animTarget = hum:FindFirstChildOfClass("Animator") or hum
+            trackConn(animTarget.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation
+                if anim then
+                    logInteraction("AnimationPlayed", { id = anim.AnimationId, name = anim.Name })
+                end
+            end))
+            trackConn(hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+                logInteraction("WalkSpeedChanged", { value = hum.WalkSpeed })
+            end))
+        end
     end
 
     if LocalPlayer.Character then bindCharacter(LocalPlayer.Character) end
@@ -1302,11 +1376,19 @@ local function installInteractionWatchers()
         bindCharacter(char)
     end))
 
+    trackConn(LocalPlayer.AttributeChanged:Connect(function(attr)
+        logInteraction("PlayerAttrChanged", { attr = attr, value = LocalPlayer:GetAttribute(attr) })
+    end))
+
     local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if pgui then
+        for _, child in ipairs(pgui:GetChildren()) do
+            if child:IsA("ScreenGui") then watchScreenGui(child) end
+        end
         trackConn(pgui.ChildAdded:Connect(function(child)
             if child:IsA("ScreenGui") then
                 logInteraction("GuiAdded", { name = child.Name, enabled = child.Enabled })
+                watchScreenGui(child)
             end
         end))
     end
@@ -1411,6 +1493,27 @@ local function generateAIBrief(envReport, entityData, acData)
         table.insert(lines, string.format("- GC Scan: `%d` config tables, `%d` AC-keyword functions (see `05_scripts_and_ac.json`)",
             #acData.gcScan.interestingTables, #acData.gcScan.keywordFunctions))
     end
+    table.insert(lines, "")
+
+    if #State.staticLogicLines > 0 then
+        table.insert(lines, "## Extracted Game Logic (from Decompiled Scripts)")
+        for i, line in ipairs(State.staticLogicLines) do
+            if i > 60 then
+                table.insert(lines, string.format("- ... (+%d more lines in `06_static_logic.txt`)", #State.staticLogicLines - 60))
+                break
+            end
+            table.insert(lines, line)
+        end
+        table.insert(lines, "")
+    end
+
+    if #State.recentInteractions > 0 then
+        table.insert(lines, "## Recent Real-Time Interactions & Animations")
+        for _, ev in ipairs(State.recentInteractions) do
+            table.insert(lines, string.format("- `[%s]` **%s**: `%s`", ev.t, ev.kind, jsonEncodeSafe(ev.detail)))
+        end
+        table.insert(lines, "")
+    end
 
     local brief = table.concat(lines, "\n")
     State.lastBriefText = brief
@@ -1439,48 +1542,85 @@ local function flushQueues()
     end
 end
 
--- Optional Decompiler Runner
+-- Auto Decompiler + Static Game Logic Extractor
+local LOGIC_KEYWORDS = {
+    "FireServer", "InvokeServer", "OnClientEvent", "OnClientInvoke",
+    ":Kick", "namecallInstance", "indexInstance", "WalkSpeed", "JumpPower",
+    "HipHeight", "Raycast", "Damage", "Cooldown", "Hitbox"
+}
+
+local function extractStaticLogic(scriptPath, src)
+    local hits = 0
+    for line in string.gmatch(src, "[^\r\n]+") do
+        if #line <= 220 then
+            for _, kw in ipairs(LOGIC_KEYWORDS) do
+                if string.find(line, kw, 1, true) then
+                    local trimmed = line:match("^%s*(.-)%s*$")
+                    table.insert(State.staticLogicLines, string.format("- `[%s]` `%s`", scriptPath, trimmed))
+                    hits += 1
+                    break
+                end
+            end
+            if hits >= 20 or #State.staticLogicLines >= 400 then break end
+        end
+    end
+end
+
 local function dumpClientScripts(statusCb)
     if not fn_decompile then
-        statusCb("No decompile() on this executor")
+        if statusCb then statusCb("No decompile() on this executor") end
         return
     end
     local targets = {}
+    local seenScr = {}
+    local function addScr(inst)
+        if not seenScr[inst] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
+            seenScr[inst] = true
+            table.insert(targets, inst)
+        end
+    end
     local function gather(root)
         if not root then return end
         for _, d in ipairs(root:GetDescendants()) do
-            if d:IsA("LocalScript") or d:IsA("ModuleScript") then
-                table.insert(targets, d)
-            end
+            addScr(d)
         end
     end
     if fn_getnilinstances then
         local okN, nils = pcall(fn_getnilinstances)
         if okN and type(nils) == "table" then
             for _, inst in ipairs(nils) do
-                if typeof(inst) == "Instance" and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
-                    table.insert(targets, inst)
-                end
+                if typeof(inst) == "Instance" then addScr(inst) end
             end
         end
     end
     gather(LocalPlayer:FindFirstChild("PlayerScripts"))
     gather(ReplicatedFirst)
+    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
     gather(ReplicatedStorage)
 
-    local maxDump = math.min(#targets, 80)
+    State.staticLogicLines = {}
+    local maxDump = math.min(#targets, 120)
     for i = 1, maxDump do
         if State.unloaded then break end
         local scr = targets[i]
-        statusCb(string.format("Decompiling %d/%d...", i, maxDump))
+        if statusCb and (i == 1 or i % 10 == 0) then
+            statusCb(string.format("Auto Decompiling %d/%d...", i, maxDump))
+        end
         local ok, src = pcall(fn_decompile, scr)
         if ok and type(src) == "string" and #src > 0 then
-            local safePath = sanitizeFileName(safeFullName(scr):gsub("%.", "_"))
-            writeDumpFile("decompiled/" .. safePath .. ".lua", "-- Path: " .. safeFullName(scr) .. "\n" .. src)
+            local fullPath = safeFullName(scr)
+            local safePath = sanitizeFileName(fullPath:gsub("%.", "_"))
+            writeDumpFile("decompiled/" .. safePath .. ".lua", "-- Path: " .. fullPath .. "\n" .. src)
+            extractStaticLogic(fullPath, src)
+            State.stats.decompiled += 1
         end
-        task.wait(0.05)
+        task.wait(0.08)
     end
-    statusCb(string.format("Decompiled up to %d scripts", maxDump))
+    writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
+    State.dirtyBrief = true
+    if statusCb then
+        statusCb(string.format("Auto Done: %d scripts, %d logic lines", State.stats.decompiled, #State.staticLogicLines))
+    end
 end
 
 -- Initial data collection (Safe mode on startup: NO __namecall hook installed automatically)
@@ -1493,10 +1633,25 @@ generateAIBrief(envReport, latestEntityData, latestAcData)
 installIncomingHooksOnly()
 installInteractionWatchers()
 
--- Background periodic flush
+-- Background periodic flush + real-time auto-updater (every 5s brief refresh)
 task.spawn(function()
+    local tickCount = 0
     while not State.unloaded do
         flushQueues()
+        tickCount += 1
+        if tickCount % 7 == 0 then -- ~5.25s
+            if State.dirtyEntities then
+                State.dirtyEntities = false
+                pcall(function()
+                    latestEntityData = collectPlayerAndEntities()
+                end)
+                State.dirtyBrief = true
+            end
+            if State.dirtyBrief then
+                State.dirtyBrief = false
+                pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
+            end
+        end
         task.wait(0.75)
     end
 end)
@@ -1540,7 +1695,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v2 (Safe) | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v3 AUTO | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
@@ -1632,8 +1787,8 @@ local function makeBtn(text, xScale, yPos, wScale, color)
     return b
 end
 
-local spyBtn = makeBtn("Spy: Safe (S->C)", 0, 92, 0.5, Color3.fromRGB(39, 130, 86))
-local acBypassBtn = makeBtn("AC Bypass", 0.5, 92, 0.5, Color3.fromRGB(168, 98, 38))
+local spyBtn = makeBtn("Spy: HookFn (Auto)", 0, 92, 0.5, Color3.fromRGB(185, 130, 35))
+local acBypassBtn = makeBtn("AC Bypass (Auto)", 0.5, 92, 0.5, Color3.fromRGB(46, 130, 95))
 local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local decompBtn = makeBtn("Dump Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
@@ -1653,20 +1808,60 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "Safe Mode (S->C). Click AC Bypass before Full Spy."
+local customMsg = "AUTO running: GC -> AC Bypass -> Decompile -> Live Brief"
 
 local function refreshStatusText()
     statusLbl.Text = string.format(
-        "Remotes: %d | Events: %d | NPCs: %d | Scripts: %d\nMode: %s (%s) | %s",
+        "Rem:%d | Evt:%d | NPC:%d | Dec:%d/%d\nMode:%s (%s) | %s",
         State.stats.remotesLogged,
         State.stats.interactionsLogged,
         State.stats.entitiesFound,
+        State.stats.decompiled,
         State.stats.scriptsFound,
         State.spyMode,
         State.acBypassActive and ("AC:" .. State.acBypassInfo.funcs .. "f/" .. State.acBypassInfo.conns .. "c") or "NoAC",
         customMsg
     )
 end
+
+-- Fully Automatic Background Pipeline (zero click required)
+task.spawn(function()
+    task.wait(0.4)
+    if State.unloaded then return end
+    customMsg = "Auto 1/4: Deep GC Scan..."
+    pcall(function()
+        latestAcData = collectScriptsAndAC(true)
+        State.dirtyBrief = true
+    end)
+
+    task.wait(0.2)
+    if State.unloaded then return end
+    customMsg = "Auto 2/4: AC Bypass..."
+    pcall(runAcBypass, function(msg) customMsg = msg end)
+    if State.acBypassActive then
+        acBypassBtn.Text = "AC Bypassed"
+        acBypassBtn.BackgroundColor3 = Color3.fromRGB(46, 130, 95)
+    end
+
+    task.wait(0.2)
+    if State.unloaded then return end
+    if installHookFnSpy() then
+        State.spyMode = "HOOKFN"
+        spyBtn.Text = "Spy: HookFn (Auto)"
+        spyBtn.BackgroundColor3 = Color3.fromRGB(185, 130, 35)
+    else
+        State.spyMode = "SAFE_S2C"
+        spyBtn.Text = "Spy: Safe (S->C)"
+        spyBtn.BackgroundColor3 = Color3.fromRGB(39, 130, 86)
+    end
+
+    task.wait(0.3)
+    if State.unloaded then return end
+    customMsg = "Auto 3/4: Decompiling & extracting logic..."
+    dumpClientScripts(function(msg) customMsg = msg end)
+    pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
+    customMsg = "LIVE Auto-Recording (play normally!)"
+end)
 
 -- Dragging (Mouse + Touch)
 do
