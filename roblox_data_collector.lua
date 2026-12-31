@@ -106,6 +106,9 @@ local State = {
     oldUnreliableFireServer = nil,
     dirtyEntities = false,
     dirtyBrief = false,
+    lastEntityScan = 0,
+    isMinimized = false,
+    decompiledSet = setmetatable({}, { __mode = "k" }),
     recentInteractions = {},
     staticLogicLines = {},
     remoteQueue = {},
@@ -584,7 +587,7 @@ local function collectPlayerAndEntities()
     local totalDesc = 0
     for _, inst in ipairs(workspace:GetDescendants()) do
         totalDesc += 1
-        if totalDesc % 2000 == 0 then task.wait() end
+        if totalDesc % 450 == 0 then task.wait() end
 
         if inst:IsA("Humanoid") then
             local model = inst.Parent
@@ -636,6 +639,7 @@ local function collectPlayerAndEntities()
     local entityCount = 0
     for _, v in pairs(entityTemplates) do entityCount += v.count end
     State.stats.entitiesFound = entityCount
+    State.lastEntityScan = os.clock()
 
     local data = {
         camera = camInfo,
@@ -650,6 +654,60 @@ local function collectPlayerAndEntities()
     }
     writeDumpFile("03_player_and_entities.json", jsonEncodeSafe(data))
     return data
+end
+
+local GC_CONFIG_KEYS = {
+    "Damage", "Cooldown", "Range", "Speed", "WalkSpeed", "MaxHealth",
+    "Price", "Cost", "Ammo", "FireRate", "Hitbox", "Spread", "Recoil"
+}
+local GC_AC_KEYWORDS = {
+    "namecallinstance", "indexinstance", "newindexinstance", "namecall", "detector",
+    "anticheat", "cheat", "kick", "ban", "exploit", "speedhack",
+    "fly", "noclip", "teleport", "tamper", "detected", "flag"
+}
+
+-- Collect interesting config tables & AC-keyword functions from one GC entry
+local function inspectGcEntry(obj, ot, gcFindings)
+    if ot == "table" and #gcFindings.interestingTables < 50 then
+        local matched = 0
+        for _, k in ipairs(GC_CONFIG_KEYS) do
+            if rawget(obj, k) ~= nil or rawget(obj, k:lower()) ~= nil then
+                matched += 1
+            end
+        end
+        if matched >= 2 then
+            table.insert(gcFindings.interestingTables, sanitizeValue(obj, 0, {}))
+        end
+    elseif ot == "function" and fn_getconstants and #gcFindings.keywordFunctions < 50 then
+        local fEnv = safeCall(getfenv, obj)
+        if fEnv ~= MY_ENV then
+            local okC, consts = pcall(fn_getconstants, obj)
+            if okC and type(consts) == "table" then
+                local hits = {}
+                for _, c in pairs(consts) do
+                    if type(c) == "string" and #c < 64 then
+                        local low = c:lower()
+                        for _, kw in ipairs(GC_AC_KEYWORDS) do
+                            if low:find(kw, 1, true) then
+                                table.insert(hits, c)
+                                break
+                            end
+                        end
+                    end
+                end
+                if #hits > 0 then
+                    local src = "?"
+                    if fn_getinfo then
+                        local okI, info = pcall(fn_getinfo, obj)
+                        if okI and info then
+                            src = tostring(info.short_src or "?") .. ":" .. tostring(info.name or "?")
+                        end
+                    end
+                    table.insert(gcFindings.keywordFunctions, { src = src, constants = hits })
+                end
+            end
+        end
+    end
 end
 
 -- 4. Scripts & Anti-Cheat / GC Scanner
@@ -738,58 +796,9 @@ local function collectScriptsAndAC(deepGc)
     if deepGc and fn_getgc then
         local ok, objects = pcall(fn_getgc, true)
         if ok and type(objects) == "table" then
-            local configKeys = {
-                "Damage", "Cooldown", "Range", "Speed", "WalkSpeed", "MaxHealth",
-                "Price", "Cost", "Ammo", "FireRate", "Hitbox", "Spread", "Recoil"
-            }
-            local acKeywords = {
-                "namecallinstance", "indexinstance", "newindexinstance", "namecall", "detector",
-                "anticheat", "cheat", "kick", "ban", "exploit", "speedhack",
-                "fly", "noclip", "teleport", "tamper", "detected", "flag"
-            }
             for i, obj in ipairs(objects) do
-                if i % 1500 == 0 then task.wait() end
-                local ot = type(obj)
-                if ot == "table" and #gcFindings.interestingTables < 50 then
-                    local matched = 0
-                    for _, k in ipairs(configKeys) do
-                        if rawget(obj, k) ~= nil or rawget(obj, k:lower()) ~= nil then
-                            matched += 1
-                        end
-                    end
-                    if matched >= 2 then
-                        table.insert(gcFindings.interestingTables, sanitizeValue(obj, 0, {}))
-                    end
-                elseif ot == "function" and fn_getconstants and #gcFindings.keywordFunctions < 50 then
-                    local fEnv = safeCall(getfenv, obj)
-                    if fEnv ~= MY_ENV then
-                        local okC, consts = pcall(fn_getconstants, obj)
-                        if okC and type(consts) == "table" then
-                            local hits = {}
-                            for _, c in pairs(consts) do
-                                if type(c) == "string" and #c < 64 then
-                                    local low = c:lower()
-                                    for _, kw in ipairs(acKeywords) do
-                                        if low:find(kw, 1, true) then
-                                            table.insert(hits, c)
-                                            break
-                                        end
-                                    end
-                                end
-                            end
-                            if #hits > 0 then
-                                local src = "?"
-                                if fn_getinfo then
-                                    local okI, info = pcall(fn_getinfo, obj)
-                                    if okI and info then
-                                        src = tostring(info.short_src or "?") .. ":" .. tostring(info.name or "?")
-                                    end
-                                end
-                                table.insert(gcFindings.keywordFunctions, { src = src, constants = hits })
-                            end
-                        end
-                    end
-                end
+                if i % 350 == 0 then task.wait() end
+                inspectGcEntry(obj, type(obj), gcFindings)
             end
         end
         State.stats.gcHits = #gcFindings.interestingTables + #gcFindings.keywordFunctions
@@ -845,6 +854,7 @@ local function enqueueRemoteEvent(dir, remoteInst, method, caller, rawArgs, argC
     end
 
     State.lastRemotePath = path
+    local resolvedCaller = caller or getCallerHint()
 
     local cleanArgs = {}
     for i = 1, math.min(argCount or #rawArgs, 12) do
@@ -857,7 +867,7 @@ local function enqueueRemoteEvent(dir, remoteInst, method, caller, rawArgs, argC
         class = remoteInst.ClassName,
         method = method,
         remote = path,
-        caller = caller,
+        caller = resolvedCaller,
         args = cleanArgs,
     }
 
@@ -883,12 +893,12 @@ local function enqueueRemoteEvent(dir, remoteInst, method, caller, rawArgs, argC
     end
     sum.count += 1
     sum.lastSeen = record.t
-    if caller and caller ~= "unknown" and #sum.callers < 5 then
+    if resolvedCaller and resolvedCaller ~= "unknown" and #sum.callers < 5 then
         local exists = false
         for _, c in ipairs(sum.callers) do
-            if c == caller then exists = true break end
+            if c == resolvedCaller then exists = true break end
         end
-        if not exists then table.insert(sum.callers, caller) end
+        if not exists then table.insert(sum.callers, resolvedCaller) end
     end
 end
 
@@ -930,7 +940,10 @@ end
 local function installIncomingHooksOnly()
     local containers = { ReplicatedStorage, workspace, LocalPlayer }
     for _, root in ipairs(containers) do
+        local idx = 0
         for _, inst in ipairs(root:GetDescendants()) do
+            idx += 1
+            if root == workspace and idx % 500 == 0 then task.wait() end
             hookIncomingRemote(inst)
         end
         trackConn(root.DescendantAdded:Connect(hookIncomingRemote))
@@ -1005,14 +1018,13 @@ local function installSafeNamecall()
                         if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
                             State.acBypassInfo.blocked += 1
                             busy = true
-                            pcall(enqueueRemoteEvent, "BLOCKED_AC", self, method, getCallerHint(), packed, packed.n)
+                            pcall(enqueueRemoteEvent, "BLOCKED_AC", self, method, nil, packed, packed.n)
                             busy = false
                             return
                         end
                         if State.spyEnabled and State.spyMode == "FULL_NC" then
                             busy = true
-                            local caller = getCallerHint()
-                            pcall(enqueueRemoteEvent, "C->S", self, method, caller, packed, packed.n)
+                            pcall(enqueueRemoteEvent, "C->S", self, method, nil, packed, packed.n)
                             busy = false
                         end
                     end
@@ -1056,10 +1068,10 @@ local function installHookFnSpy()
             local packed = table.pack(...)
             if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
                 State.acBypassInfo.blocked += 1
-                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "FireServer", getCallerHint(), packed, packed.n)
+                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "FireServer", nil, packed, packed.n)
                 return
             end
-            pcall(enqueueRemoteEvent, "C->S", self, "FireServer", getCallerHint(), packed, packed.n)
+            pcall(enqueueRemoteEvent, "C->S", self, "FireServer", nil, packed, packed.n)
         end
         return State.oldFireServer(self, ...)
     end))
@@ -1077,10 +1089,10 @@ local function installHookFnSpy()
             local packed = table.pack(...)
             if State.acBypassActive and isAcReportCall(self, packed, packed.n) then
                 State.acBypassInfo.blocked += 1
-                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "InvokeServer", getCallerHint(), packed, packed.n)
+                pcall(enqueueRemoteEvent, "BLOCKED_AC", self, "InvokeServer", nil, packed, packed.n)
                 return nil
             end
-            pcall(enqueueRemoteEvent, "C->S", self, "InvokeServer", getCallerHint(), packed, packed.n)
+            pcall(enqueueRemoteEvent, "C->S", self, "InvokeServer", nil, packed, packed.n)
         end
         return State.oldInvokeServer(self, ...)
     end))
@@ -1093,7 +1105,7 @@ local function installHookFnSpy()
     return State.hookFnInstalled
 end
 
-local function runAcBypass(statusCb)
+local function runAcBypass(statusCb, acDataOut)
     local patchedFuncs, disabledConns = 0, 0
     local acSources = {}
     local neutralized = {}
@@ -1180,9 +1192,13 @@ local function runAcBypass(statusCb)
                 end
             end
 
+            local gcFindings = acDataOut and { interestingTables = {}, keywordFunctions = {} } or nil
             for i, obj in ipairs(objects) do
-                if i % 1200 == 0 then task.wait() end
+                if i % 350 == 0 then task.wait() end
                 local ot = type(obj)
+                if gcFindings then
+                    inspectGcEntry(obj, ot, gcFindings)
+                end
                 if ot == "function" and isAcFunction(obj) then
                     neutralizeFn(obj, nil)
                 elseif ot == "table" then
@@ -1199,6 +1215,11 @@ local function runAcBypass(statusCb)
                         end
                     end
                 end
+            end
+            if acDataOut and gcFindings then
+                acDataOut.gcScan = gcFindings
+                State.stats.gcHits = #gcFindings.interestingTables + #gcFindings.keywordFunctions
+                writeDumpFile("05_scripts_and_ac.json", jsonEncodeSafe(acDataOut))
             end
         end
     end
@@ -1315,7 +1336,10 @@ local function installInteractionWatchers()
         end
     end))
 
+    local cdIdx = 0
     for _, inst in ipairs(workspace:GetDescendants()) do
+        cdIdx += 1
+        if cdIdx % 500 == 0 then task.wait() end
         if inst:IsA("ClickDetector") then
             watchClickDetector(inst)
         end
@@ -1324,8 +1348,8 @@ local function installInteractionWatchers()
         if State.unloaded then return end
         if inst:IsA("ClickDetector") then
             watchClickDetector(inst)
-            State.dirtyEntities = true
-        elseif inst:IsA("Humanoid") or inst:IsA("ProximityPrompt") then
+            if os.clock() - State.lastEntityScan >= 45 then State.dirtyEntities = true end
+        elseif (inst:IsA("Humanoid") or inst:IsA("ProximityPrompt")) and (os.clock() - State.lastEntityScan >= 45) then
             State.dirtyEntities = true
         end
     end))
@@ -1566,7 +1590,15 @@ local function extractStaticLogic(scriptPath, src)
     end
 end
 
-local function dumpClientScripts(statusCb)
+local CORE_SCRIPT_SKIP = {
+    PlayerModule = true, CameraModule = true, ControlModule = true, Animate = true,
+    RbxCharacterSounds = true, BubbleChat = true, ChatScript = true, EmotesMenu = true,
+    ChatMain = true, PlayerScriptsLoader = true, AtomicBinding = true, TouchThumbstick = true,
+    DynamicThumbstick = true, TouchJump = true, Keyboard = true, MouseLockController = true,
+    BaseCamera = true, ClassicCamera = true, Poppercam = true, Invisicam = true,
+}
+
+local function dumpClientScripts(statusCb, isAuto)
     if not fn_decompile then
         if statusCb then statusCb("No decompile() on this executor") end
         return
@@ -1574,7 +1606,7 @@ local function dumpClientScripts(statusCb)
     local targets = {}
     local seenScr = {}
     local function addScr(inst)
-        if not seenScr[inst] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
+        if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
             seenScr[inst] = true
             table.insert(targets, inst)
         end
@@ -1585,28 +1617,34 @@ local function dumpClientScripts(statusCb)
             addScr(d)
         end
     end
-    if fn_getnilinstances then
-        local okN, nils = pcall(fn_getnilinstances)
-        if okN and type(nils) == "table" then
-            for _, inst in ipairs(nils) do
-                if typeof(inst) == "Instance" then addScr(inst) end
+    -- Priority order: game logic scripts first; skip heavy NilInstances/PlayerGui in auto mode
+    gather(LocalPlayer:FindFirstChild("PlayerScripts"))
+    gather(ReplicatedFirst)
+    gather(ReplicatedStorage)
+    if not isAuto then
+        gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+        if fn_getnilinstances then
+            local okN, nils = pcall(fn_getnilinstances)
+            if okN and type(nils) == "table" then
+                for _, inst in ipairs(nils) do
+                    if typeof(inst) == "Instance" then addScr(inst) end
+                end
             end
         end
     end
-    gather(LocalPlayer:FindFirstChild("PlayerScripts"))
-    gather(ReplicatedFirst)
-    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-    gather(ReplicatedStorage)
 
-    State.staticLogicLines = {}
-    local maxDump = math.min(#targets, 120)
+    local maxDump = math.min(#targets, isAuto and 40 or 100)
+    local baseDelay = isAuto and 0.40 or 0.25
     for i = 1, maxDump do
         if State.unloaded then break end
         local scr = targets[i]
-        if statusCb and (i == 1 or i % 10 == 0) then
-            statusCb(string.format("Auto Decompiling %d/%d...", i, maxDump))
+        State.decompiledSet[scr] = true
+        if statusCb and (i == 1 or i % 5 == 0) then
+            statusCb(string.format("%s Decompile %d/%d...", isAuto and "Lite" or "Dump", i, maxDump))
         end
+        local t0 = os.clock()
         local ok, src = pcall(fn_decompile, scr)
+        local dt = os.clock() - t0
         if ok and type(src) == "string" and #src > 0 then
             local fullPath = safeFullName(scr)
             local safePath = sanitizeFileName(fullPath:gsub("%.", "_"))
@@ -1614,12 +1652,17 @@ local function dumpClientScripts(statusCb)
             extractStaticLogic(fullPath, src)
             State.stats.decompiled += 1
         end
-        task.wait(0.08)
+        -- Adaptive thermal/FPS cooldown on mobile
+        local waitTime = baseDelay
+        if dt > 0.08 then
+            waitTime = math.max(baseDelay, math.min(isAuto and 1.5 or 1.0, dt * (isAuto and 3 or 2)))
+        end
+        task.wait(waitTime)
     end
     writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
     State.dirtyBrief = true
     if statusCb then
-        statusCb(string.format("Auto Done: %d scripts, %d logic lines", State.stats.decompiled, #State.staticLogicLines))
+        statusCb(string.format("Decompiled %d | Logic: %d lines", State.stats.decompiled, #State.staticLogicLines))
     end
 end
 
@@ -1633,14 +1676,14 @@ generateAIBrief(envReport, latestEntityData, latestAcData)
 installIncomingHooksOnly()
 installInteractionWatchers()
 
--- Background periodic flush + real-time auto-updater (every 5s brief refresh)
+-- Background periodic flush + throttled auto-updater (mobile-friendly I/O)
 task.spawn(function()
     local tickCount = 0
     while not State.unloaded do
         flushQueues()
         tickCount += 1
-        if tickCount % 7 == 0 then -- ~5.25s
-            if State.dirtyEntities then
+        if tickCount % 8 == 0 then -- ~16s
+            if State.dirtyEntities and (os.clock() - State.lastEntityScan >= 45) then
                 State.dirtyEntities = false
                 pcall(function()
                     latestEntityData = collectPlayerAndEntities()
@@ -1652,7 +1695,7 @@ task.spawn(function()
                 pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
             end
         end
-        task.wait(0.75)
+        task.wait(2.0)
     end
 end)
 
@@ -1695,7 +1738,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v3 AUTO | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v3.1 LITE | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
@@ -1808,9 +1851,10 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "AUTO running: GC -> AC Bypass -> Decompile -> Live Brief"
+local customMsg = "LITE AUTO: initializing smoothly..."
 
 local function refreshStatusText()
+    if State.isMinimized then return end
     statusLbl.Text = string.format(
         "Rem:%d | Evt:%d | NPC:%d | Dec:%d/%d\nMode:%s (%s) | %s",
         State.stats.remotesLogged,
@@ -1824,26 +1868,19 @@ local function refreshStatusText()
     )
 end
 
--- Fully Automatic Background Pipeline (zero click required)
+-- Fully Automatic Background Pipeline (single GC pass + adaptive decompile)
 task.spawn(function()
-    task.wait(0.4)
+    task.wait(1.2)
     if State.unloaded then return end
-    customMsg = "Auto 1/4: Deep GC Scan..."
-    pcall(function()
-        latestAcData = collectScriptsAndAC(true)
-        State.dirtyBrief = true
-    end)
-
-    task.wait(0.2)
-    if State.unloaded then return end
-    customMsg = "Auto 2/4: AC Bypass..."
-    pcall(runAcBypass, function(msg) customMsg = msg end)
+    customMsg = "Auto 1/3: Single GC Scan & AC Bypass..."
+    pcall(runAcBypass, function(msg) customMsg = msg end, latestAcData)
+    State.dirtyBrief = true
     if State.acBypassActive then
         acBypassBtn.Text = "AC Bypassed"
         acBypassBtn.BackgroundColor3 = Color3.fromRGB(46, 130, 95)
     end
 
-    task.wait(0.2)
+    task.wait(0.3)
     if State.unloaded then return end
     if installHookFnSpy() then
         State.spyMode = "HOOKFN"
@@ -1855,12 +1892,12 @@ task.spawn(function()
         spyBtn.BackgroundColor3 = Color3.fromRGB(39, 130, 86)
     end
 
-    task.wait(0.3)
+    task.wait(1.0)
     if State.unloaded then return end
-    customMsg = "Auto 3/4: Decompiling & extracting logic..."
-    dumpClientScripts(function(msg) customMsg = msg end)
+    customMsg = "Auto 3/3: Lite Decompile (smooth)..."
+    dumpClientScripts(function(msg) customMsg = msg end, true)
     pcall(generateAIBrief, envReport, latestEntityData, latestAcData)
-    customMsg = "LIVE Auto-Recording (play normally!)"
+    customMsg = "LIVE Recording (smooth mode)"
 end)
 
 -- Dragging (Mouse + Touch)
@@ -1890,6 +1927,7 @@ end
 local minimized = false
 trackConn(minBtn.MouseButton1Click:Connect(function()
     minimized = not minimized
+    State.isMinimized = minimized
     body.Visible = not minimized
     frame.Size = minimized and UDim2.new(0, 220, 0, 32) or UDim2.new(0, 310, 0, 324)
     minBtn.Text = minimized and "+" or "-"
@@ -1997,7 +2035,7 @@ trackConn(decompBtn.MouseButton1Click:Connect(function()
         dumpClientScripts(function(msg)
             customMsg = msg
             refreshStatusText()
-        end)
+        end, false)
     end)
 end))
 
@@ -2070,6 +2108,6 @@ end))
 task.spawn(function()
     while not State.unloaded do
         refreshStatusText()
-        task.wait(0.5)
+        task.wait(1.0)
     end
 end)
