@@ -1143,27 +1143,31 @@ local function runAcBypass(statusCb, acDataOut)
 
     local function isAdonisSource(s)
         if type(s) ~= "string" then return false end
-        return string.sub(s, 1, 8) == ".Client."
+        return (s == ".Client.Core.Anti")
             or string.find(s, "Anti_Cheat", 1, true) ~= nil
-            or string.find(s, "ClientMover", 1, true) ~= nil
     end
 
     local function isAcFunction(fn)
         if type(fn) ~= "function" then return false end
         if fn_iscclosure and safeCall(fn_iscclosure, fn) then return false end
         if isProtectedGameOrSelf(fn) then return false end
+        local src = ""
         if fn_getinfo then
             local okI, info = pcall(fn_getinfo, fn)
-            if okI and info and info.short_src and isAdonisSource(tostring(info.short_src)) then
-                return true
+            if okI and info and info.short_src then
+                src = tostring(info.short_src)
             end
         end
+        local inAnti = isAdonisSource(src)
         if not fn_getconstants then return false end
         local okC, consts = pcall(fn_getconstants, fn)
         if not okC or type(consts) ~= "table" then return false end
         for _, c in pairs(consts) do
             if type(c) == "string" and #c < 80 then
                 local low = string.lower(c)
+                if inAnti and (string.find(low, "detected", 1, true) or string.find(low, "tamper protection", 1, true) or string.find(low, "anti kick", 1, true) or string.find(low, "exploiting", 1, true)) then
+                    return true
+                end
                 for _, s in ipairs(strongTerms) do
                     if string.find(low, s, 1, true) then
                         return true
@@ -1202,13 +1206,13 @@ local function runAcBypass(statusCb, acDataOut)
 
             local gcFindings = acDataOut and { interestingTables = {}, keywordFunctions = {} } or nil
             for i, obj in ipairs(objects) do
-                if i % 350 == 0 then task.wait() end
+                if i % 220 == 0 then task.wait() end
                 local ot = type(obj)
                 if gcFindings then
                     inspectGcEntry(obj, ot, gcFindings)
                 end
                 if ot == "function" and isAcFunction(obj) then
-                    neutralizeFn(obj, nil)
+                    neutralizeFn(obj, false)
                 elseif ot == "table" then
                     local keyHits = 0
                     for _, dk in ipairs(detectorTableKeys) do
@@ -1221,6 +1225,8 @@ local function runAcBypass(statusCb, acDataOut)
                                 pcall(rawset, obj, k, function() return false end)
                             end
                         end
+                    elseif type(rawget(obj, "Detected")) == "function" and type(rawget(obj, "AddDetector")) == "function" then
+                        neutralizeFn(rawget(obj, "Detected"), true, "Anti.Detected")
                     end
                 end
             end
@@ -1764,7 +1770,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v3.2 ZERO-LAG | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v3.3 CLEAN | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
