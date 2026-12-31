@@ -83,6 +83,7 @@ local fn_identifyexecutor = ex("identifyexecutor") or ex("getexecutorname")
 
 local MY_ENV = getfenv(1)
 local fn_iscclosure = ex("iscclosure")
+local fn_getnilinstances = ex("getnilinstances")
 
 -- State
 local State = {
@@ -653,6 +654,7 @@ local function collectScriptsAndAC(deepGc)
         PlayerGui = {},
         ReplicatedFirst = {},
         ReplicatedStorage = {},
+        NilInstances = {},
     }
     local function gatherScripts(root, bucket)
         if not root then return end
@@ -669,8 +671,21 @@ local function collectScriptsAndAC(deepGc)
     gatherScripts(LocalPlayer:FindFirstChildOfClass("PlayerGui"), scripts.PlayerGui)
     gatherScripts(ReplicatedFirst, scripts.ReplicatedFirst)
     gatherScripts(ReplicatedStorage, scripts.ReplicatedStorage)
+    if fn_getnilinstances then
+        local okN, nils = pcall(fn_getnilinstances)
+        if okN and type(nils) == "table" then
+            for _, inst in ipairs(nils) do
+                if typeof(inst) == "Instance" and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
+                    table.insert(scripts.NilInstances, {
+                        class = inst.ClassName,
+                        path = "NIL." .. tostring(inst.Name),
+                    })
+                end
+            end
+        end
+    end
 
-    State.stats.scriptsFound = #scripts.PlayerScripts + #scripts.PlayerGui + #scripts.ReplicatedFirst + #scripts.ReplicatedStorage
+    State.stats.scriptsFound = #scripts.PlayerScripts + #scripts.PlayerGui + #scripts.ReplicatedFirst + #scripts.ReplicatedStorage + #scripts.NilInstances
 
     -- Anti-cheat connection audit via getconnections
     local acConnections = {}
@@ -1137,21 +1152,45 @@ local function runAcBypass(statusCb)
         if statusCb then statusCb("AC Bypass: scanning GC...") end
         local ok, objects = pcall(fn_getgc, true)
         if ok and type(objects) == "table" then
+            local detectorTableKeys = {
+                "namecallInstance", "indexInstance", "newindexInstance",
+                "rawmetamethod", "Detected", "RLocked"
+            }
+            local function neutralizeFn(fn, returnVal, label)
+                if type(fn) ~= "function" or isCoreOrSelf(fn) then return end
+                if fn_iscclosure and safeCall(fn_iscclosure, fn) then return end
+                local src = label or "?"
+                if fn_getinfo then
+                    local okI, info = pcall(fn_getinfo, fn)
+                    if okI and info and info.short_src then
+                        src = tostring(info.short_src)
+                        acSources[src] = true
+                    end
+                end
+                table.insert(neutralized, src)
+                if fn_hookfunction then
+                    local okH = pcall(fn_hookfunction, fn, fn_newcclosure(function() return returnVal end))
+                    if okH then patchedFuncs += 1 end
+                end
+            end
+
             for i, obj in ipairs(objects) do
                 if i % 1200 == 0 then task.wait() end
-                if type(obj) == "function" and isAcFunction(obj) then
-                    local src = "?"
-                    if fn_getinfo then
-                        local okI, info = pcall(fn_getinfo, obj)
-                        if okI and info and info.short_src then
-                            src = tostring(info.short_src)
-                            acSources[src] = true
-                        end
+                local ot = type(obj)
+                if ot == "function" and isAcFunction(obj) then
+                    neutralizeFn(obj, nil)
+                elseif ot == "table" then
+                    local keyHits = 0
+                    for _, dk in ipairs(detectorTableKeys) do
+                        if rawget(obj, dk) ~= nil then keyHits += 1 end
                     end
-                    table.insert(neutralized, src)
-                    if fn_hookfunction then
-                        local okH = pcall(fn_hookfunction, obj, fn_newcclosure(function() return end))
-                        if okH then patchedFuncs += 1 end
+                    if rawget(obj, "namecallInstance") ~= nil or keyHits >= 2 then
+                        for k, v in pairs(obj) do
+                            if type(v) == "function" then
+                                neutralizeFn(v, false, "Table." .. tostring(k))
+                                pcall(rawset, obj, k, function() return false end)
+                            end
+                        end
                     end
                 end
             end
@@ -1415,6 +1454,16 @@ local function dumpClientScripts(statusCb)
             end
         end
     end
+    if fn_getnilinstances then
+        local okN, nils = pcall(fn_getnilinstances)
+        if okN and type(nils) == "table" then
+            for _, inst in ipairs(nils) do
+                if typeof(inst) == "Instance" and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
+                    table.insert(targets, inst)
+                end
+            end
+        end
+    end
     gather(LocalPlayer:FindFirstChild("PlayerScripts"))
     gather(ReplicatedFirst)
     gather(ReplicatedStorage)
@@ -1491,7 +1540,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe | Place " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v2 (Safe) | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
