@@ -1,9 +1,9 @@
 --[[
-    monica | SBO:R Safe Hub v3.0
+    monica | SBO:R Safe Hub v3.1
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
-    - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather & 120 st/s default Fly Speed
-    - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Combat Script Diagnostic (sbor_combat_debug.txt)
+    - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather + 120 st/s Fly + Underground 3.5-20m
+    - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Full Combat & DamageMob Diagnostic (sbor_combat_debug.txt)
     - Safe Move Speed assist + Boss Scanner & Auto Boss by Player Level + Shop Tele + ESP + Fly + Safe Noclip
 ]]
 
@@ -108,7 +108,7 @@ local Config = {
     farmRouteMode = "BossLine", -- "BossLine" | "Circle"
     moveMode = "FlyNoclip",   -- "FlyNoclip" | "Walk"
     hitPosMode = "Behind",    -- "Behind" | "Underground"
-    underDepth = 5.0,
+    underDepth = 7.5,
     standOffset = 4.5,
     farmRange = 3000,
     encounterRadius = 115,
@@ -2647,17 +2647,49 @@ local function dumpCombatScriptsOnce(force)
 
         local char = LocalPlayer.Character
         if char then
-            local sword = char:FindFirstChild("Sword") or char:FindFirstChildOfClass("Tool")
-            if sword then
-                table.insert(lines, "Weapon: " .. sword:GetFullName() .. " (" .. sword.ClassName .. ")")
-                for _, d in ipairs(sword:GetDescendants()) do
-                    if d:IsA("BasePart") then
-                        table.insert(lines, string.format("  Part %s (%s) Size=(%.2f,%.2f,%.2f) Touch=%s Query=%s",
-                            d.Name, d.ClassName, d.Size.X, d.Size.Y, d.Size.Z, tostring(d.CanTouch), tostring(d.CanQuery)))
+            for _, wName in ipairs({ "Sword", "Sword2" }) do
+                local sword = char:FindFirstChild(wName) or (wName == "Sword" and char:FindFirstChildOfClass("Tool") or nil)
+                if sword then
+                    table.insert(lines, "Weapon[" .. wName .. "]: " .. sword:GetFullName() .. " (" .. sword.ClassName .. ")")
+                    for _, d in ipairs(sword:GetDescendants()) do
+                        if d:IsA("BasePart") then
+                            table.insert(lines, string.format("  Part %s (%s) Size=(%.2f,%.2f,%.2f) Touch=%s Query=%s Massless=%s",
+                                d.Name, d.ClassName, d.Size.X, d.Size.Y, d.Size.Z, tostring(d.CanTouch), tostring(d.CanQuery), tostring(d.Massless)))
+                        elseif d:IsA("JointInstance") or d:IsA("WeldConstraint") then
+                            local p0 = d.Part0 and d.Part0:GetFullName() or "nil"
+                            local p1 = d.Part1 and d.Part1:GetFullName() or "nil"
+                            table.insert(lines, string.format("  Joint %s (%s) P0=%s -> P1=%s", d.Name, d.ClassName, p0, p1))
+                        end
+                    end
+                elseif wName == "Sword" then
+                    table.insert(lines, "Weapon[Sword]: nil (chua rut kiem)")
+                end
+            end
+        end
+
+        local pStats = LocalPlayer:FindFirstChild("PlayerStats")
+        local wStat = pStats and pStats:FindFirstChild("Weapon")
+        if wStat then
+            table.insert(lines, "EquippedStat: " .. tostring(wStat.Value))
+            local assets = ReplicatedStorage:FindFirstChild("Assets")
+            if assets then
+                for _, folderName in ipairs({ "Weapons", "Weapon", "Items", "Models" }) do
+                    local f = assets:FindFirstChild(folderName)
+                    local item = f and f:FindFirstChild(tostring(wStat.Value), true)
+                    if item then
+                        local attrs = {}
+                        for ak, av in pairs(item:GetAttributes()) do
+                            table.insert(attrs, tostring(ak) .. "=" .. tostring(av))
+                        end
+                        local kids = {}
+                        for _, c in ipairs(item:GetChildren()) do
+                            local cv = (c:IsA("ValueBase") and ("=" .. tostring(c.Value))) or ""
+                            table.insert(kids, c.Name .. "(" .. c.ClassName .. cv .. ")")
+                        end
+                        table.insert(lines, "AssetWeapon: " .. item:GetFullName() .. " Attrs={" .. table.concat(attrs, ", ") .. "} Children={" .. table.concat(kids, ", ") .. "}")
+                        break
                     end
                 end
-            else
-                table.insert(lines, "Weapon: nil (chua rut kiem)")
             end
         end
 
@@ -2705,79 +2737,107 @@ local function dumpCombatScriptsOnce(force)
             end
         end
 
-        -- Scan Lua closures touching combat remotes / raycast / hitbox constants
+        -- Scan Lua closures: Pass 1 high-priority DamageMob / SwordConn / Overlap / Range, Pass 2 BladePart / CombatAction
         if fn_getgc and fn_getconstants then
-            table.insert(lines, "-- GC Combat Closures --")
+            table.insert(lines, "-- GC Combat Closures (Unlimited Priority Pass) --")
             local okG, objs = pcall(fn_getgc, false)
-            local hits = 0
             local mySrc = fn_getinfo and safeCall(function() return fn_getinfo(function() end).short_src end) or nil
-            local interesting = {
-                DamageMob = true, SwordConn = true, CombatAction = true,
-                RayTouchPart = true, RayService = true, BladePart = true,
-                SwordSkillActive = true, UseSwordSkill = true, MaxTargets = true,
+            local prioKeys = {
+                DamageMob = true, SwordConn = true, MaxTargets = true, OneHit = true,
+                GetPartsInPart = true, GetPartBoundsInBox = true, GetPartBoundsInRadius = true,
+                OverlapParams = true, hitbox = true, Hitbox = true, Reach = true, reach = true,
+                Touched = true, TouchEnded = true, bodyReach = true,
             }
+            local secKeys = {
+                CombatAction = true, RayTouchPart = true, RayService = true, BladePart = true,
+                SwordSkillActive = true, UseSwordSkill = true, candamage = true, slashDeb = true,
+            }
+            local prioList, secList = {}, {}
             if okG and type(objs) == "table" then
                 for _, obj in ipairs(objs) do
                     if type(obj) == "function" and not (fn_iscclosure and safeCall(fn_iscclosure, obj)) then
                         local okK, ks = pcall(fn_getconstants, obj)
                         if okK and type(ks) == "table" then
-                            local matchedKey = nil
+                            local pk, sk = nil, nil
                             for _, v in pairs(ks) do
-                                if type(v) == "string" and interesting[v] then
-                                    matchedKey = v
-                                    break
+                                if type(v) == "string" then
+                                    if prioKeys[v] and not pk then pk = v end
+                                    if secKeys[v] and not sk then sk = v end
                                 end
                             end
-                            if matchedKey then
+                            if pk or sk then
                                 local info = fn_getinfo and safeCall(fn_getinfo, obj) or nil
                                 local src = info and tostring(info.short_src or "?") or "?"
                                 if not mySrc or src ~= mySrc then
-                                    hits = hits + 1
-                                    local kParts = {}
-                                    for k, v in pairs(ks) do
-                                        if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
-                                            table.insert(kParts, tostring(k) .. "=" .. string.sub(tostring(v), 1, 36))
-                                        end
+                                    local rec = { obj = obj, key = pk or sk, ks = ks, info = info, src = src }
+                                    if pk then
+                                        table.insert(prioList, rec)
+                                    elseif #secList < 35 then
+                                        table.insert(secList, rec)
                                     end
-                                    table.insert(lines, string.format("  [GC#%d hit=%s] src=%s line=%s",
-                                        hits, matchedKey, src, tostring(info and (info.currentline or info.linedefined) or "?")))
-                                    table.insert(lines, "    Consts: " .. table.concat(kParts, ", "))
-                                    if hits >= 25 then break end
                                 end
                             end
                         end
                     end
                 end
             end
+
+            local function emitGcRec(idx, tag, rec)
+                local kParts = {}
+                for k, v in pairs(rec.ks) do
+                    if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+                        table.insert(kParts, tostring(k) .. "=" .. string.sub(tostring(v), 1, 44))
+                    end
+                end
+                table.insert(lines, string.format("  [%s#%d hit=%s] src=%s line=%s",
+                    tag, idx, rec.key, rec.src, tostring(rec.info and (rec.info.currentline or rec.info.linedefined) or "?")))
+                table.insert(lines, "    Consts: " .. table.concat(kParts, ", "))
+                if tag == "PRIO" and fn_getupvalues then
+                    local okU, ups = pcall(fn_getupvalues, rec.obj)
+                    if okU and type(ups) == "table" then
+                        local uParts = {}
+                        for k, v in pairs(ups) do
+                            table.insert(uParts, tostring(k) .. "=" .. typeof(v) .. "(" .. string.sub(tostring(v), 1, 36) .. ")")
+                        end
+                        if #uParts > 0 then
+                            table.insert(lines, "    Upvals: " .. table.concat(uParts, ", "))
+                        end
+                    end
+                end
+            end
+
+            table.insert(lines, "  Total PRIO hits: " .. #prioList .. " | SEC hits sampled: " .. #secList)
+            for i, rec in ipairs(prioList) do
+                if i > 60 then break end
+                emitGcRec(i, "PRIO", rec)
+            end
+            for i, rec in ipairs(secList) do
+                emitGcRec(i, "SEC", rec)
+            end
         end
 
-        -- Decompile targeted SBO:R combat scripts spaced out gently
+        -- Decompile missing / previously-truncated SBO:R combat scripts WITHOUT 30KB cutoff
         if fn_decompile then
             local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
             local chud = pgui and pgui:FindFirstChild("CombatHUD")
             local cli = pgui and pgui:FindFirstChild("CLIENT")
             local rt = cli and cli:FindFirstChild("Runtime")
+            local cfeel = pgui and pgui:FindFirstChild("CombatFeel")
             local mods = ReplicatedStorage:FindFirstChild("Modules")
-            local mUtil = mods and mods:FindFirstChild("Utility")
             local mShared = mods and mods:FindFirstChild("Shared")
-            local mMeta = mods and mods:FindFirstChild("Metadata")
-            local mCData = mMeta and mMeta:FindFirstChild("CombatData")
-            local rayMgr = mShared and mShared:FindFirstChild("RaycastManager")
+            local cfMod = mShared and mShared:FindFirstChild("CombatFeel")
 
             local targets = {
-                { "CombatHUD.CombatClient", chud and chud:FindFirstChild("CombatClient") },
-                { "CombatHUD.M1Step", chud and chud:FindFirstChild("M1Step") },
-                { "CombatHUD.CriticalClient", chud and chud:FindFirstChild("CriticalClient") },
-                { "CombatHUD.DashStrike", chud and chud:FindFirstChild("DashStrike") },
-                { "CLIENT.M07_SwordConnectLegacy", rt and rt:FindFirstChild("M07_SwordConnectLegacy") },
-                { "CLIENT.M20_TargetingCombat", rt and rt:FindFirstChild("M20_TargetingCombat") },
-                { "CLIENT.ButtonBindings", rt and rt:FindFirstChild("ButtonBindings") },
-                { "CLIENT.MobileGamepadUI", rt and rt:FindFirstChild("MobileGamepadUI") },
-                { "Modules.Utility.RayTouchPart", mUtil and mUtil:FindFirstChild("RayTouchPart") },
-                { "Modules.Shared.RaycastManager", rayMgr },
-                { "Modules.Shared.RayService", rayMgr and rayMgr:FindFirstChild("RayService") },
-                { "Modules.Shared.CombatSpecs", mShared and mShared:FindFirstChild("CombatSpecs") },
-                { "Modules.Metadata.CombatData", mCData and mCData:FindFirstChild("CombatData") },
+                { "CLIENT.M06_WeaponPrime", rt and rt:FindFirstChild("M06_WeaponPrime") },
+                { "CLIENT.SkillKitClient", rt and rt:FindFirstChild("SkillKitClient") },
+                { "CLIENT.M23_RemotesItemOps", rt and rt:FindFirstChild("M23_RemotesItemOps") },
+                { "CLIENT.M18_InputKeyDown", rt and rt:FindFirstChild("M18_InputKeyDown") },
+                { "CombatHUD.CombatClient [FULL]", chud and chud:FindFirstChild("CombatClient") },
+                { "CLIENT.M20_TargetingCombat [FULL]", rt and rt:FindFirstChild("M20_TargetingCombat") },
+                { "CombatFeel.CombatFeelClient", cfeel and cfeel:FindFirstChild("CombatFeelClient") },
+                { "Modules.Shared.CombatFeel", cfMod },
+                { "Modules.Shared.CombatFeel.Predict", cfMod and cfMod:FindFirstChild("Predict") },
+                { "Modules.Shared.CombatFeel.Util", cfMod and cfMod:FindFirstChild("Util") },
             }
 
             for _, pair in ipairs(targets) do
@@ -2786,8 +2846,8 @@ local function dumpCombatScriptsOnce(force)
                 if scr then
                     local okD, src = pcall(fn_decompile, scr)
                     local s = okD and tostring(src or "") or ("ERR: " .. tostring(src))
-                    if #s > 30000 then
-                        s = string.sub(s, 1, 30000) .. "\n-- [TRUNCATED " .. #s .. " bytes]"
+                    if #s > 250000 then
+                        s = string.sub(s, 1, 250000) .. "\n-- [TRUNCATED " .. #s .. " bytes]"
                     end
                     table.insert(lines, "\n==== " .. label .. " (ok=" .. tostring(okD) .. ", len=" .. #s .. ") ====")
                     table.insert(lines, s)
@@ -3579,10 +3639,10 @@ addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem l
         end
     end, 2, Color3.fromRGB(37, 99, 235))
 
-addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.5 - 8.0m)",
+addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.5 - 20.0m)",
     function() return string.format("%.1fm", Config.underDepth) end,
     function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
-    function() Config.underDepth = math.min(8.0, Config.underDepth + 0.5) end, 3)
+    function() Config.underDepth = math.min(20.0, Config.underDepth + 0.5) end, 3)
 
 addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm Level (co the tat/doi kieu)",
     function() return Config.gomQuai end,
