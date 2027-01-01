@@ -35,6 +35,11 @@ local Teams = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirs
 local Tags = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirstChild("Tags"))
 local CombatConfig = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirstChild("CombatConfig"))
 local Simulation = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirstChild("Simulation"))
+local Rarities = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirstChild("Rarities"))
+local MapConfig = safeReq(Shared:FindFirstChild("Config") and Shared.Config:FindFirstChild("MapConfig"))
+local MatchClock = safeReq(Shared:FindFirstChild("Utils") and Shared.Utils:FindFirstChild("MatchClock"))
+local BattleRoyaleUtils = safeReq(Shared:FindFirstChild("Utils") and Shared.Utils:FindFirstChild("BattleRoyaleUtils"))
+local WeaponInfo = safeReq(Shared:FindFirstChild("Weapons") and Shared.Weapons:FindFirstChild("WeaponInfo"))
 local ProjectileMod = safeReq(Shared:FindFirstChild("Weapons") and Shared.Weapons:FindFirstChild("Projectiles") and Shared.Weapons.Projectiles:FindFirstChild("Projectile"))
 local ProjectileManager = safeReq(Shared:FindFirstChild("Weapons") and Shared.Weapons:FindFirstChild("Projectiles") and Shared.Weapons.Projectiles:FindFirstChild("ProjectileManager"))
 local WeaponController = safeReq(Client:FindFirstChild("Combat") and Client.Combat:FindFirstChild("WeaponController"))
@@ -46,6 +51,12 @@ if not Net or not Net.packets then return end
 
 -- Config
 local cfg = {
+    -- Auto Clear Map
+    autoClear = false,       -- Auto Drop -> Open Epic/Leg Chests -> Grab Guns -> Sky Hunt + Auto AimKill
+    prioritizeLowHp = true,  -- Uu tien ke dich it mau (HP + Shield thap nhat)
+    autoFlySpeed = 220,      -- Toc do bay (studs/s)
+    autoFlyHeight = 95,      -- Do cao bay tren troi (studs)
+    autoChestGoal = 3,       -- So ruong uu tien mo toi da khi bat dau/chua du sung tim/vang
     -- ESP
     espBox = true,
     espLine = true,
@@ -658,14 +669,21 @@ local function selectAimKillTarget(origin, maxRange, pen, wCfg)
     local enemies = collectEnemies(false)
     local best, bestScore, bestOrigin = nil, math.huge, nil
     local rangeLimit = math.min(cfg.killRange, maxRange * 0.98)
+    local lowHpMode = cfg.prioritizeLowHp or cfg.autoClear
 
     for _, e in ipairs(enemies) do
         local dist3D = (e.torso.Position - origin).Magnitude
         if dist3D <= rangeLimit then
             local useOrig, okHit = resolveBestOriginForTarget(origin, e, pen)
             if okHit then
-                -- Prioritize closest active threat; finish knocked enemies if none standing closer
-                local score = dist3D + (e.knocked and 85 or 0) + (e.hp * 0.15)
+                local totalHp = e.hp + e.shields
+                local score
+                if lowHpMode then
+                    -- Strictly prioritize lowest total HP, with knock penalty & slight distance tie-breaker
+                    score = totalHp + (e.knocked and 85 or 0) + (dist3D * 0.02)
+                else
+                    score = dist3D + (e.knocked and 85 or 0) + (e.hp * 0.15)
+                end
                 if score < bestScore then
                     bestScore = score
                     best = e
@@ -804,7 +822,16 @@ local statusInfo = {
     enemyCount = 0,
     lastShotAt = 0,
     shotsFired = 0,
+    autoMode = "Idle",
 }
+
+local function isCombatGunInfo(info, wCfg)
+    if not info or not wCfg or not wCfg.General then return false end
+    if info.Id == "Leviathan Hook" or info.Id == "Fists" then return false end
+    if wCfg.General.Slot == "Melee" then return false end
+    if not wCfg.Projectile and not wCfg.Spray then return false end
+    return true
+end
 
 local function tryAutoEquipBestGun()
     if not cfg.autoEquipGun or not State or not State.Combat then return end
@@ -813,18 +840,602 @@ local function tryAutoEquipBestGun()
     local okCfgs, loadoutCfgs = pcall(State.Combat.loadoutConfigs)
     if not okSlot or type(loadoutInfo) ~= "table" or type(loadoutCfgs) ~= "table" then return end
 
+    local numSlots = 3
+    if State.Loadout and State.Loadout.numSlots then
+        local okN, n = pcall(State.Loadout.numSlots)
+        if okN and type(n) == "number" and n >= 1 then numSlots = n end
+    end
+
+    local curInfo = curSlot and loadoutInfo[curSlot]
     local curCfg = curSlot and loadoutCfgs[curSlot]
-    if curCfg and curCfg.Projectile and not (loadoutInfo[curSlot] and loadoutInfo[curSlot].Id == "Leviathan Hook") then
+    local curValid = isCombatGunInfo(curInfo, curCfg)
+    local curRarity = (curValid and curCfg.General and curCfg.General.Rarity) or -1
+
+    local bestSlot, bestScore = nil, -1
+    for slot = 1, numSlots do
+        local info = loadoutInfo[slot]
+        local c = loadoutCfgs[slot]
+        if isCombatGunInfo(info, c) then
+            local rarity = (c.General and c.General.Rarity) or 1
+            local rangeBonus = (c.Projectile and c.Projectile.Range and math.min(c.Projectile.Range, 500) * 0.05) or 0
+            local score = rarity * 100 + rangeBonus + (slot == curSlot and 5 or 0)
+            if score > bestScore then
+                bestScore = score
+                bestSlot = slot
+            end
+        end
+    end
+
+    if bestSlot and bestSlot ~= curSlot then
+        if not curValid or ((loadoutCfgs[bestSlot].General.Rarity or 1) > curRarity) then
+            pcall(State.Combat.equippedSlot, bestSlot)
+        end
+    end
+end
+
+-- =========================================================================
+-- LAYER 6B: AUTO FARM / CLEAR MAP ENGINE
+-- Drop -> Open Epic(4)/Legendary(5) Chests -> Grab Guns -> Sky Orbit + LowHP AimKill
+-- =========================================================================
+
+local TAG_CHEST = (Tags and Tags.Chest) or "Chest"
+local RARITY_EPIC = 4
+local RARITY_LEGENDARY = 5
+if type(Rarities) == "table" then
+    for idx, rName in ipairs(Rarities) do
+        if rName == "Epic" then RARITY_EPIC = idx end
+        if rName == "Legendary" then RARITY_LEGENDARY = idx end
+    end
+end
+
+local autoState = {
+    flightTarget = nil,
+    flightLook = nil,
+    hoverPos = nil,
+    openedChests = {},      -- [chestInst] = timestamp
+    holdChest = nil,
+    holdChestSince = 0,
+    lootWaitUntil = 0,
+    pickupCooldown = {},    -- [id] = timestamp
+    chestsOpenedCount = 0,
+    lootPhaseDone = false,
+    lastDropSend = 0,
+    savedCollide = {},      -- [BasePart] = bool
+    isFlying = false,
+    orbitSeed = math.random() * 6.28,
+}
+
+local function restoreCollision()
+    for part, orig in pairs(autoState.savedCollide) do
+        if typeof(part) == "Instance" and part.Parent then
+            pcall(function() part.CanCollide = orig end)
+        end
+    end
+    table.clear(autoState.savedCollide)
+    autoState.isFlying = false
+end
+
+local function setCharacterNoCollide(ch)
+    if not ch then return end
+    for _, desc in ipairs(ch:GetDescendants()) do
+        if desc:IsA("BasePart") and desc.CanCollide then
+            if autoState.savedCollide[desc] == nil then
+                autoState.savedCollide[desc] = true
+            end
+            desc.CanCollide = false
+        end
+    end
+end
+
+local function getMatchNow()
+    if MatchClock and type(MatchClock.now) == "function" then
+        local ok, t = pcall(MatchClock.now)
+        if ok and type(t) == "number" then return t end
+    end
+    return serverNow()
+end
+
+local function getSafeZoneInfo()
+    if BattleRoyaleUtils and type(BattleRoyaleUtils.getSafeZoneNow) == "function" then
+        local ok, z = pcall(BattleRoyaleUtils.getSafeZoneNow)
+        if ok and type(z) == "table" and typeof(z.Position) == "Vector3" and type(z.Radius) == "number" then
+            return z.Position, z.Radius
+        end
+    end
+    if State and State.BattleRoyale and State.BattleRoyale.safeZone then
+        local ok, z = pcall(State.BattleRoyale.safeZone)
+        if ok and type(z) == "table" and typeof(z.Position) == "Vector3" and type(z.Radius) == "number" then
+            return z.Position, z.Radius
+        end
+    end
+    return nil, nil
+end
+
+local function clampToSafeZone(pos, margin)
+    local zCenter, zRadius = getSafeZoneInfo()
+    if not zCenter or not zRadius or zRadius <= 25 then
+        return pos
+    end
+    local maxR = math.max(15, zRadius - (margin or 18))
+    local dx = pos.X - zCenter.X
+    local dz = pos.Z - zCenter.Z
+    local xzMag = math.sqrt(dx * dx + dz * dz)
+    if xzMag > maxR and xzMag > 1e-4 then
+        local s = maxR / xzMag
+        return Vector3.new(zCenter.X + dx * s, pos.Y, zCenter.Z + dz * s)
+    end
+    return pos
+end
+
+local function getGroundY(x, z, fallbackY)
+    local p = RaycastParams.new()
+    p.FilterType = Enum.RaycastFilterType.Exclude
+    p.CollisionGroup = "Characters"
+    p.RespectCanCollide = true
+    p.FilterDescendantsInstances = buildIgnoreList()
+    local hit = workspace:Raycast(Vector3.new(x, (fallbackY or 250) + 220, z), Vector3.new(0, -800, 0), p)
+    if hit then
+        return hit.Position.Y
+    end
+    return fallbackY or 20
+end
+
+local function evaluateMyLoadout()
+    local numSlots = 3
+    if State and State.Loadout and State.Loadout.numSlots then
+        local okN, n = pcall(State.Loadout.numSlots)
+        if okN and type(n) == "number" and n >= 1 then numSlots = n end
+    end
+    local gunCount = 0
+    local emptySlot = nil
+    local meleeSlot = nil
+    local weakestSlot = nil
+    local weakestRarity = 999
+    local bestGunRarity = 0
+    local maxGunRange = 220
+    local hasLegendary = false
+
+    local loadout = {}
+    if State and State.Combat and State.Combat.myLoadout then
+        local okL, l = pcall(State.Combat.myLoadout)
+        if okL and type(l) == "table" then loadout = l end
+    end
+
+    for slot = 1, numSlots do
+        local item = loadout[slot]
+        if not item or item.weaponNetId == nil then
+            if not emptySlot then emptySlot = slot end
+        elseif WeaponInfo and WeaponInfo.fromNetId then
+            local okW, info, baseCfg = pcall(WeaponInfo.fromNetId, item.weaponNetId)
+            if okW and info and baseCfg then
+                if isCombatGunInfo(info, baseCfg) then
+                    gunCount = gunCount + 1
+                    local rar = (baseCfg.General and baseCfg.General.Rarity) or 1
+                    if rar >= RARITY_LEGENDARY then hasLegendary = true end
+                    if rar > bestGunRarity then bestGunRarity = rar end
+                    if rar < weakestRarity then
+                        weakestRarity = rar
+                        weakestSlot = slot
+                    end
+                    local rng = (baseCfg.Projectile and baseCfg.Projectile.Range) or 220
+                    if rng > maxGunRange then maxGunRange = rng end
+                else
+                    if not meleeSlot then meleeSlot = slot end
+                end
+            end
+        end
+    end
+
+    return {
+        numSlots = numSlots,
+        gunCount = gunCount,
+        emptySlot = emptySlot,
+        meleeSlot = meleeSlot,
+        weakestSlot = weakestSlot,
+        weakestRarity = weakestRarity,
+        bestGunRarity = bestGunRarity,
+        maxGunRange = maxGunRange,
+        hasLegendary = hasLegendary,
+    }
+end
+
+local function getChestRarity(chest)
+    local r = chest:GetAttribute("Rarity")
+    if type(r) == "number" then return r end
+    for _, d in ipairs(chest:GetDescendants()) do
+        local n = string.lower(d.Name)
+        if string.find(n, "legendary", 1, true) then return RARITY_LEGENDARY end
+        if string.find(n, "epic", 1, true) then return RARITY_EPIC end
+        if string.find(n, "rare", 1, true) then return 3 end
+        if string.find(n, "uncommon", 1, true) then return 2 end
+    end
+    return 1
+end
+
+local function getChestPosition(chest)
+    local ok, pv = pcall(function() return chest:GetPivot() end)
+    if ok and typeof(pv) == "CFrame" then return pv.Position end
+    local pp = chest:FindFirstChild("Placement") or chest:FindFirstChild("RootPart") or chest:FindFirstChildWhichIsA("BasePart", true)
+    return pp and pp.Position or nil
+end
+
+local function findBestChest(myPos, wantHighOnly)
+    local now = os.clock()
+    local best, bestScore, bestPos, bestRar = nil, math.huge, nil, 0
+    local seen = {}
+
+    local function consider(chest)
+        if not chest or seen[chest] or not chest:IsA("Model") or not chest:IsDescendantOf(workspace) then return end
+        seen[chest] = true
+        if not CollectionService:HasTag(chest, TAG_CHEST) then return end
+        local openedAt = autoState.openedChests[chest]
+        if openedAt and now - openedAt < 4 then return end
+        local pos = getChestPosition(chest)
+        if not pos or isInLobbyArea(pos) then return end
+        local rar = getChestRarity(chest)
+        if wantHighOnly and rar < RARITY_EPIC then return end
+
+        local dist = (pos - myPos).Magnitude
+        local tierBias
+        if rar >= RARITY_LEGENDARY then
+            tierBias = 0
+        elseif rar == RARITY_EPIC then
+            tierBias = 160
+        else
+            tierBias = 50000 - (rar * 2000)
+        end
+        local score = tierBias + dist
+        if score < bestScore then
+            bestScore = score
+            best = chest
+            bestPos = pos
+            bestRar = rar
+        end
+    end
+
+    local okT, tagged = pcall(function() return CollectionService:GetTagged(TAG_CHEST) end)
+    if okT and type(tagged) == "table" then
+        for _, c in ipairs(tagged) do consider(c) end
+    end
+    local brFolder = workspace:FindFirstChild("BR_Chests")
+    if brFolder then
+        for _, c in ipairs(brFolder:GetChildren()) do consider(c) end
+    end
+
+    return best, bestPos, bestRar
+end
+
+local function findBestDroppedGun(myPos, loadEval, maxSearchDist)
+    if not State or not State.Loadout or not State.Loadout.droppedItems or not WeaponInfo or not WeaponInfo.fromNetId then
+        return nil
+    end
+    local okD, dropped = pcall(State.Loadout.droppedItems)
+    if not okD or type(dropped) ~= "table" then return nil end
+
+    local now = os.clock()
+    local bestId, bestItem, bestRarity, bestSlot, bestScore, bestName = nil, nil, 0, nil, math.huge, ""
+
+    for idKey, item in pairs(dropped) do
+        local numId = tonumber(idKey)
+        if numId and type(item) == "table" and item.weaponNetId and typeof(item.droppedAt) == "Vector3" then
+            local cd = autoState.pickupCooldown[numId]
+            if (not cd or now > cd) and not isInLobbyArea(item.droppedAt) then
+                local dist = (item.droppedAt - myPos).Magnitude
+                if not maxSearchDist or dist <= maxSearchDist then
+                    local okW, info, baseCfg = pcall(WeaponInfo.fromNetId, item.weaponNetId)
+                    if okW and isCombatGunInfo(info, baseCfg) then
+                        local rar = (baseCfg.General and baseCfg.General.Rarity) or 1
+                        local targetSlot = nil
+                        if loadEval.emptySlot then
+                            targetSlot = loadEval.emptySlot
+                        elseif loadEval.meleeSlot then
+                            targetSlot = loadEval.meleeSlot
+                        elseif loadEval.weakestSlot and rar > loadEval.weakestRarity then
+                            if not (rar >= RARITY_LEGENDARY and loadEval.hasLegendary and loadEval.weakestRarity < RARITY_LEGENDARY) then
+                                targetSlot = loadEval.weakestSlot
+                            end
+                        end
+
+                        if targetSlot then
+                            -- Strongly prefer higher rarity guns near us
+                            local score = dist - (rar * 95)
+                            if score < bestScore then
+                                bestScore = score
+                                bestId = numId
+                                bestItem = item
+                                bestRarity = rar
+                                bestSlot = targetSlot
+                                bestName = (baseCfg.General and baseCfg.General.DisplayName) or info.Id or "Gun"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if bestId then
+        return bestId, bestItem, bestRarity, bestSlot, bestName
+    end
+    return nil
+end
+
+local function selectAutoHuntEnemy(myPos)
+    local enemies = collectEnemies(false)
+    local best, bestScore = nil, math.huge
+    for _, e in ipairs(enemies) do
+        local totalHp = e.hp + e.shields
+        local dist = (e.torso.Position - myPos).Magnitude
+        local score = totalHp + (e.knocked and 75 or 0) + (dist * 0.015)
+        if score < bestScore then
+            bestScore = score
+            best = e
+        end
+    end
+    return best
+end
+
+local function computeSkyHoverPosition(enemy, wCfg, myPos)
+    local ePos = enemy.torso.Position
+    local gunRange = (wCfg and wCfg.Projectile and wCfg.Projectile.Range) or 220
+    local projLife = (Simulation and Simulation.ProjectileLifetime) or 2.5
+    local maxFlightDist = (wCfg and wCfg.Projectile and wCfg.Projectile.Velocity and wCfg.Projectile.Velocity > 0)
+        and (wCfg.Projectile.Velocity * projLife * 0.72)
+        or 9999
+    local effRange = math.clamp(math.min(gunRange * 0.78, cfg.killRange * 0.90, maxFlightDist), 32, 320)
+
+    local desiredHeight = math.clamp(math.min(cfg.autoFlyHeight, effRange * 0.72), 26, effRange - 8)
+    local horiz = math.sqrt(math.max(0, effRange * effRange - desiredHeight * desiredHeight))
+
+    local rayP = RaycastParams.new()
+    rayP.FilterType = Enum.RaycastFilterType.Exclude
+    rayP.CollisionGroup = "Projectiles"
+    rayP.RespectCanCollide = true
+    rayP.FilterDescendantsInstances = buildIgnoreList()
+
+    -- Test clear-LOS orbit angles high in the sky at effRange from enemy
+    local scales = {
+        { h = horiz, y = desiredHeight },
+        { h = horiz * 0.75, y = desiredHeight * 0.65 },
+        { h = effRange * 0.5, y = 16 },
+        { h = 18, y = 10 },
+    }
+    local baseAngle = autoState.orbitSeed + os.clock() * 0.35
+
+    for _, sc in ipairs(scales) do
+        for step = 0, 7 do
+            local ang = baseAngle + (step * 0.785398163)
+            local cand = Vector3.new(
+                ePos.X + math.cos(ang) * sc.h,
+                ePos.Y + sc.y,
+                ePos.Z + math.sin(ang) * sc.h
+            )
+            cand = clampToSafeZone(cand, 16)
+            -- Ensure open air around hover point and clear LOS to enemy torso
+            local dirToEnemy = ePos - cand
+            local distToEnemy = dirToEnemy.Magnitude
+            if distToEnemy <= gunRange * 0.92 and distToEnemy <= cfg.killRange * 0.96 then
+                local losHit = workspace:Raycast(cand + Vector3.new(0, 1.5, 0), ePos - (cand + Vector3.new(0, 1.5, 0)), rayP)
+                if not losHit or isPartOfModel(losHit.Instance, enemy.model) then
+                    return cand
+                end
+            end
+        end
+    end
+
+    -- Fallback: fly directly above enemy at safe height within gun range
+    local fallbackY = ePos.Y + math.min(desiredHeight, effRange * 0.75)
+    return clampToSafeZone(Vector3.new(ePos.X + 20, fallbackY, ePos.Z + 20), 16)
+end
+
+local function stepAutoClear(dt)
+    if not cfg.autoClear then
+        if autoState.isFlying then
+            restoreCollision()
+        end
+        autoState.flightTarget = nil
+        statusInfo.autoMode = "Idle"
         return
     end
 
-    for slot = 1, 4 do
-        local info = loadoutInfo[slot]
-        local c = loadoutCfgs[slot]
-        if info and c and (c.Projectile or c.Spray) and info.Id ~= "Leviathan Hook" then
-            pcall(State.Combat.equippedSlot, slot)
+    local ch = LocalPlayer.Character
+    local hrp = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not ch or not hrp or not hum or hum.Health <= 0 then
+        statusInfo.autoMode = "Wait Respawn"
+        return
+    end
+
+    -- Check Lobby
+    if Teams and Teams.of and Teams.isLobbyTeam then
+        local myTeam = Teams.of(LocalPlayer)
+        if myTeam and Teams.isLobbyTeam(myTeam) then
+            autoState.chestsOpenedCount = 0
+            autoState.lootPhaseDone = false
+            autoState.holdChest = nil
+            statusInfo.autoMode = "Lobby Wait"
+            if autoState.isFlying then restoreCollision() end
             return
         end
+    end
+
+    local myPos = hrp.Position
+    if isInLobbyArea(myPos) then
+        statusInfo.autoMode = "Lobby/Staging"
+        if autoState.isFlying then restoreCollision() end
+        return
+    end
+
+    -- Phase 0: Drop from Blimp / Land from Skydive so weapons unlock
+    if State and State.Combat and State.Combat.hasDropped then
+        local okDr, droppedFlag = pcall(State.Combat.hasDropped)
+        if okDr and not droppedFlag then
+            statusInfo.autoMode = "Blimp Drop..."
+            local dropStart = -1
+            if State.BattleRoyale and State.BattleRoyale.droppingStartTime then
+                local okDs, ds = pcall(State.BattleRoyale.droppingStartTime)
+                if okDs and type(ds) == "number" then dropStart = ds end
+            end
+            if dropStart > 0 and getMatchNow() >= dropStart and os.clock() - autoState.lastDropSend > 0.7 then
+                autoState.lastDropSend = os.clock()
+                local lookCf = CFrame.new(myPos, myPos + Vector3.new(0, -1, -0.5))
+                pcall(function() Net.packets.drop.send(lookCf) end)
+            end
+            return
+        end
+    end
+
+    local hasLandedFlag = true
+    if State and State.Combat and State.Combat.hasLanded then
+        local okL, landed = pcall(State.Combat.hasLanded)
+        if okL then hasLandedFlag = landed end
+    end
+
+    if not hasLandedFlag then
+        local c, cPos = findBestChest(myPos, false)
+        local landTarget = cPos and (cPos + Vector3.new(0, 2.5, 0)) or Vector3.new(myPos.X, getGroundY(myPos.X, myPos.Z, myPos.Y) + 2, myPos.Z)
+        statusInfo.autoMode = "Landing..."
+        autoState.flightTarget = landTarget
+    else
+        -- On map: keep AimKill ON so once armed we clear fast
+        if not cfg.aimKill then
+            cfg.aimKill = true
+            if env.__BR_SYNC_TOGGLES and env.__BR_SYNC_TOGGLES.aimKill then
+                pcall(env.__BR_SYNC_TOGGLES.aimKill)
+            end
+        end
+
+        local loadEval = evaluateMyLoadout()
+        local now = os.clock()
+
+        -- Check if still in initial loot window (post-chest spawn pause or lacking good guns)
+        local dropId, dropItem, dropRar, dropSlot, dropName = findBestDroppedGun(
+            myPos,
+            loadEval,
+            (loadEval.gunCount == 0 or not autoState.lootPhaseDone) and 900 or 45
+        )
+
+        local chestTarget, chestPos, chestRar = nil, nil, 0
+        if loadEval.gunCount == 0 or (not autoState.lootPhaseDone and autoState.chestsOpenedCount < cfg.autoChestGoal and loadEval.bestGunRarity < RARITY_EPIC) then
+            -- First search Epic/Legendary chests across map; if none and 0 guns, take any chest
+            chestTarget, chestPos, chestRar = findBestChest(myPos, loadEval.gunCount > 0)
+            if not chestTarget and loadEval.gunCount == 0 then
+                chestTarget, chestPos, chestRar = findBestChest(myPos, false)
+            end
+        end
+
+        if dropId and dropItem and ((now < autoState.lootWaitUntil) or loadEval.gunCount == 0 or dropRar >= RARITY_EPIC or (dropItem.droppedAt - myPos).Magnitude <= 55) then
+            -- Phase 1A: Grab dropped gun
+            local pPos = dropItem.droppedAt
+            statusInfo.autoMode = "Loot: " .. tostring(dropName)
+            autoState.flightTarget = pPos + Vector3.new(0, 3.2, 0)
+            autoState.flightLook = pPos
+            if (pPos - myPos).Magnitude <= 12 then
+                autoState.pickupCooldown[dropId] = now + 1.5
+                pcall(function()
+                    Net.packets.e38ABKk4S1dQL0nZ.send({
+                        id = dropId,
+                        slot = dropSlot
+                    })
+                end)
+            end
+        elseif now < autoState.lootWaitUntil then
+            -- Brief wait right after opening a chest so dropped guns appear
+            statusInfo.autoMode = "Loot: Cho do..."
+            autoState.flightTarget = myPos
+        elseif chestTarget and chestPos then
+            -- Phase 1B: Go open priority chest (Purple/Epic & Gold/Legendary first)
+            local rarName = (chestRar >= RARITY_LEGENDARY and "Vang") or (chestRar == RARITY_EPIC and "Tim" or "Thuong")
+            statusInfo.autoMode = "Mo ruong " .. rarName
+            autoState.flightTarget = chestPos + Vector3.new(0, 3.8, 0)
+            autoState.flightLook = chestPos
+
+            if (chestPos - myPos).Magnitude <= 14 then
+                if autoState.holdChest ~= chestTarget then
+                    autoState.holdChest = chestTarget
+                    autoState.holdChestSince = now
+                elseif now - autoState.holdChestSince >= 0.42 then
+                    autoState.openedChests[chestTarget] = now
+                    autoState.chestsOpenedCount = autoState.chestsOpenedCount + 1
+                    autoState.holdChest = nil
+                    autoState.lootWaitUntil = now + 0.65
+                    pcall(function() CollectionService:RemoveTag(chestTarget, TAG_CHEST) end)
+                    pcall(function() Net.packets.K3roVbYgVmeW51QA.send(chestTarget) end)
+                end
+            else
+                autoState.holdChest = nil
+            end
+        else
+            -- Phase 2: Done gearing -> Fly up to Sky Hunt & Clear Map!
+            if loadEval.gunCount >= 1 then
+                autoState.lootPhaseDone = true
+            end
+            tryAutoEquipBestGun()
+            local w = getEquippedWeaponObj()
+            local wCfg = w and w.Config
+
+            local enemy = selectAutoHuntEnemy(myPos)
+            if enemy then
+                local hoverPos = computeSkyHoverPosition(enemy, wCfg, myPos)
+                local eDist = math.floor((enemy.torso.Position - myPos).Magnitude + 0.5)
+                statusInfo.autoMode = string.format("SkyKill: %s [%dHP/%dm]", enemy.name, math.ceil(enemy.hp + enemy.shields), eDist)
+                autoState.flightTarget = hoverPos
+                autoState.flightLook = enemy.torso.Position
+            else
+                -- No enemies spotted yet: cruise high above Safe Zone center scanning map
+                local zCenter, zRadius = getSafeZoneInfo()
+                local patrolX = zCenter and zCenter.X or myPos.X
+                local patrolZ = zCenter and zCenter.Z or myPos.Z
+                if zRadius and zRadius > 60 then
+                    local a = os.clock() * 0.45
+                    local r = math.min(zRadius * 0.45, 220)
+                    patrolX = patrolX + math.cos(a) * r
+                    patrolZ = patrolZ + math.sin(a) * r
+                end
+                local cruiseY = getGroundY(patrolX, patrolZ, myPos.Y) + cfg.autoFlyHeight
+                statusInfo.autoMode = "Sky Scan Map..."
+                autoState.flightTarget = Vector3.new(patrolX, cruiseY, patrolZ)
+                autoState.flightLook = nil
+            end
+        end
+    end
+
+    -- Apply smooth AC-safe sky flight & hover
+    local dest = autoState.flightTarget
+    if dest then
+        autoState.isFlying = true
+        setCharacterNoCollide(ch)
+        local minY = (MapConfig and MapConfig.VoidKillY and (MapConfig.VoidKillY + 40)) or -250
+        if dest.Y < minY then
+            dest = Vector3.new(dest.X, minY, dest.Z)
+        end
+
+        -- When taking off into sky hunt, climb up to sky altitude before cruising across the map
+        local flyDest = dest
+        local horizDist = Vector3.new(dest.X - myPos.X, 0, dest.Z - myPos.Z).Magnitude
+        if autoState.lootPhaseDone and myPos.Y < dest.Y - 22 and horizDist > 60 then
+            flyDest = Vector3.new(myPos.X + (dest.X - myPos.X) * 0.25, dest.Y, myPos.Z + (dest.Z - myPos.Z) * 0.25)
+        end
+
+        local delta = flyDest - myPos
+        local dist = delta.Magnitude
+        local step = math.min(dist, math.max(cfg.autoFlySpeed, 40) * math.clamp(dt, 0.005, 0.08))
+        local nextPos
+        if dist <= 2.5 then
+            nextPos = flyDest
+        else
+            nextPos = myPos + delta.Unit * step
+        end
+
+        local lookVec = (autoState.flightLook and (autoState.flightLook - nextPos)) or hrp.CFrame.LookVector
+        local lookXZ = Vector3.new(lookVec.X, 0, lookVec.Z)
+        if lookXZ.Magnitude > 0.05 then
+            hrp.CFrame = CFrame.new(nextPos, nextPos + lookXZ.Unit)
+        else
+            hrp.CFrame = CFrame.new(nextPos) * hrp.CFrame.Rotation
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
     end
 end
 
@@ -1170,7 +1781,7 @@ end
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.new(0, 250, 0, 340)
+main.Size = UDim2.new(0, 250, 0, 390)
 main.Position = UDim2.new(0, 14, 0, 86)
 main.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
 main.BackgroundTransparency = 0.08
@@ -1276,6 +1887,8 @@ local function addSection(txt)
     l.Parent = body
 end
 
+local toggleSyncFns = {}
+
 local function addToggle(label, key, onChange)
     uiOrder = uiOrder + 1
     local btn = Instance.new("TextButton")
@@ -1299,6 +1912,7 @@ local function addToggle(label, key, onChange)
         btn.Text = (on and "[ON]  " or "[OFF] ") .. label
     end
     sync()
+    toggleSyncFns[key] = sync
 
     trackConn(btn.MouseButton1Click:Connect(function()
         cfg[key] = not cfg[key]
@@ -1306,6 +1920,7 @@ local function addToggle(label, key, onChange)
         if onChange then pcall(onChange, cfg[key]) end
     end))
 end
+env.__BR_SYNC_TOGGLES = toggleSyncFns
 
 local function addStepper(label, key, step, minV, maxV, suffix)
     uiOrder = uiOrder + 1
@@ -1366,6 +1981,24 @@ local function addStepper(label, key, step, minV, maxV, suffix)
     end))
 end
 
+addSection("  AUTO FARM / CLEAR MAP")
+addToggle("Auto Clear Map (Full)", "autoClear", function(on)
+    if on then
+        autoState.lootPhaseDone = false
+        autoState.chestsOpenedCount = 0
+        autoState.holdChest = nil
+        cfg.aimKill = true
+        if toggleSyncFns.aimKill then pcall(toggleSyncFns.aimKill) end
+    else
+        restoreCollision()
+        autoState.flightTarget = nil
+        statusInfo.autoMode = "Idle"
+    end
+end)
+addToggle("Uu tien It Mau (Low HP)", "prioritizeLowHp")
+addStepper("Auto Fly Speed", "autoFlySpeed", 40, 80, 400, "")
+addStepper("Auto Sky Height", "autoFlyHeight", 15, 35, 200, "m")
+
 addSection("  AIMBOT (Lock: Than / Torso)")
 addToggle("Aim Slide (Dan Duoi)", "aimSlide")
 addToggle("Aim Kill (Kill Aura)", "aimKill")
@@ -1408,7 +2041,7 @@ local minimized = false
 trackConn(minBtn.MouseButton1Click:Connect(function()
     minimized = not minimized
     body.Visible = not minimized
-    main.Size = minimized and UDim2.new(0, 250, 0, 30) or UDim2.new(0, 250, 0, 340)
+    main.Size = minimized and UDim2.new(0, 250, 0, 30) or UDim2.new(0, 250, 0, 390)
     minBtn.Text = minimized and "+" or "-"
 end))
 
@@ -1419,6 +2052,7 @@ end))
 local function cleanupAll()
     if isUnloaded then return end
     isUnloaded = true
+    restoreCollision()
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
@@ -1458,17 +2092,20 @@ trackConn(RunService.RenderStepped:Connect(function()
             local tgtText = statusInfo.targetName ~= "None"
                 and (statusInfo.targetName .. " (" .. tostring(statusInfo.targetDist) .. "m)")
                 or (activeLockedTarget and os.clock() < overrideExpiresAt and activeLockedTarget.name or "None")
+            local line2 = cfg.autoClear
+                and ("Auto: " .. tostring(statusInfo.autoMode))
+                or string.format("Wpn: %s | Tgt: %s", tostring(statusInfo.weapon), tostring(tgtText))
             statusLbl.Text = string.format(
-                "AC: PureLua+LogSafe | Enemies: %d\nWpn: %s | Tgt: %s",
+                "AC: PureLua+LogSafe | Enemies: %d\n%s",
                 statusInfo.enemyCount,
-                tostring(statusInfo.weapon),
-                tostring(tgtText)
+                line2
             )
         end)
     end
 end))
 
-trackConn(RunService.Heartbeat:Connect(function()
+trackConn(RunService.Heartbeat:Connect(function(dt)
     if isUnloaded then return end
+    pcall(stepAutoClear, dt)
     pcall(stepAimKill)
 end))
