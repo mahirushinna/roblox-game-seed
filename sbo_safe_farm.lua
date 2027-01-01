@@ -1,5 +1,5 @@
 --[[
-    monica | SBO:R Safe Hub v2.8
+    monica | SBO:R Safe Hub v2.9
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
     - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
@@ -50,6 +50,10 @@ local fn_iscclosure = ex("iscclosure")
 local fn_getinfo = ex("getinfo") or (debug and debug.getinfo) or nil
 local fn_getconnections = ex("getconnections")
 local fn_firesignal = ex("firesignal")
+local fn_getupvalues = ex("getupvalues") or (debug and debug.getupvalues) or nil
+local fn_setupvalue = ex("setupvalue") or (debug and debug.setupvalue) or nil
+local fn_getconstants = ex("getconstants") or (debug and debug.getconstants) or nil
+local fn_decompile = ex("decompile")
 local fn_writefile = ex("writefile")
 local fn_makefolder = ex("makefolder")
 local fn_isfolder = ex("isfolder")
@@ -185,6 +189,10 @@ local State = {
     lastCdTbl = nil,
     lastCdChangedAt = 0,
     skillConfirmedMethod = nil,
+    skillPauseM1Until = 0,
+    skillLastErr = "",
+    skillWaitingM1 = false,
+    skillDumped = false,
     lastNoclipScan = 0,
     lastSkillBySlot = {},
     skillPressPendingUntil = 0,
@@ -799,14 +807,18 @@ local function makeTouchInputObj(btn, stateEnum)
     local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5
     local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5
     local changedSig = makeMiniSignal()
+    local destroySig = makeMiniSignal()
     local propSigs = {}
     local obj = {
+        ClassName = "InputObject",
+        Name = "InputObject",
         UserInputType = Enum.UserInputType.Touch,
         UserInputState = stateEnum,
         KeyCode = Enum.KeyCode.Unknown,
         Position = Vector3.new(cx, cy, 0),
         Delta = Vector3.zero,
         Changed = changedSig,
+        Destroying = destroySig,
         GetPropertyChangedSignal = function(_, prop)
             local key = tostring(prop or "")
             if not propSigs[key] then
@@ -814,6 +826,11 @@ local function makeTouchInputObj(btn, stateEnum)
             end
             return propSigs[key]
         end,
+        IsA = function(_, cls)
+            return cls == "InputObject" or cls == "Instance" or cls == "Object"
+        end,
+        GetAttribute = function() return nil end,
+        SetAttribute = function() end,
         IsModifierKeyDown = function() return false end,
     }
     obj._emitState = function(newState)
@@ -879,7 +896,12 @@ local function fireSignalWithConns(sig, ...)
             local anyFired = false
             for _, c in ipairs(conns) do
                 if c and (c.Enabled == nil or c.Enabled) and type(c.Function) == "function" then
-                    task.spawn(pcall, c.Function, table.unpack(args, 1, args.n))
+                    task.spawn(function(...)
+                        local okCall, errCall = pcall(c.Function, ...)
+                        if not okCall and errCall ~= nil then
+                            State.skillLastErr = tostring(errCall)
+                        end
+                    end, table.unpack(args, 1, args.n))
                     anyFired = true
                 end
             end
@@ -1043,7 +1065,156 @@ local function fireGuiTapOnly(btn)
     return false
 end
 
--- Fire clean paired Touch InputBegan -> delayed SAME-object InputEnded (Lua c.Function only)
+-- Clean up ONLY our own fake input table reference if a HitPad/KeyF closure kept it
+local function releaseStuckInputRef(btn, inputObj)
+    if not (btn and inputObj and fn_getconnections and fn_getupvalues) then return end
+    local okB, begSig = pcall(function() return btn.InputBegan end)
+    if not okB or not begSig then return end
+    local okC, conns = pcall(fn_getconnections, begSig)
+    if not okC or type(conns) ~= "table" then return end
+
+    local seenFn, seenTbl = {}, {}
+    local function scrubFn(fn, depth)
+        if type(fn) ~= "function" or seenFn[fn] or depth > 2 then return end
+        seenFn[fn] = true
+        local okU, ups = pcall(fn_getupvalues, fn)
+        if not okU or type(ups) ~= "table" then return end
+        for idx, val in pairs(ups) do
+            if rawequal(val, inputObj) then
+                if fn_setupvalue then
+                    pcall(fn_setupvalue, fn, idx, nil)
+                end
+            elseif type(val) == "table" and not seenTbl[val] then
+                seenTbl[val] = true
+                if rawget(val, inputObj) ~= nil then
+                    pcall(rawset, val, inputObj, nil)
+                end
+                local arrIdx = nil
+                for k, tv in pairs(val) do
+                    if rawequal(tv, inputObj) then
+                        if type(k) == "number" then
+                            arrIdx = k
+                        else
+                            pcall(rawset, val, k, nil)
+                        end
+                    end
+                end
+                if arrIdx then
+                    pcall(table.remove, val, arrIdx)
+                end
+            elseif type(val) == "function" then
+                scrubFn(val, depth + 1)
+            end
+        end
+    end
+
+    for _, c in ipairs(conns) do
+        if c and type(c.Function) == "function" then
+            scrubFn(c.Function, 0)
+        end
+    end
+end
+
+-- Safe once-per-session skill diagnostics (NEVER touches UserInputService.getconnections)
+local function dumpSkillDiagnosticOnce(keyF, reason)
+    if State.skillDumped then return end
+    State.skillDumped = true
+    if not fn_writefile then return end
+    task.spawn(function()
+        pcall(function()
+            local lines = {
+                "=== SBO:R Skill F Diagnostic ===",
+                "Reason: " .. tostring(reason),
+                "LastErr: " .. tostring(State.skillLastErr),
+                "ConfirmedMethod: " .. tostring(State.skillConfirmedMethod) .. " | CurrentMethod: " .. tostring(State.skillMethodIdx),
+            }
+            local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local pipe = pgui and pgui:FindFirstChild("SBO_SkillPipeline")
+            local cdVal = pipe and pipe:FindFirstChild("CD")
+            table.insert(lines, "CD.Value: " .. tostring(cdVal and cdVal.Value))
+            for _, attr in ipairs({ "SkillSlot_G", "SkillSlot_T", "CritClass", "Guarding" }) do
+                table.insert(lines, "LP.Attr." .. attr .. ": " .. tostring(LocalPlayer:GetAttribute(attr)))
+            end
+            local char = LocalPlayer.Character
+            if char then
+                for _, attr in ipairs({ "PostMotionUntil", "CombatUntil", "Attacking" }) do
+                    local v = char:GetAttribute(attr)
+                    if v ~= nil then
+                        table.insert(lines, "Char.Attr." .. attr .. ": " .. tostring(v))
+                    end
+                end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    local tracks = {}
+                    for _, tr in ipairs(hum:GetPlayingAnimationTracks()) do
+                        table.insert(tracks, string.format("%s(%.2f/%.2f)", tr.Name, tr.TimePosition, tr.Length))
+                    end
+                    table.insert(lines, "PlayingAnims: " .. table.concat(tracks, ", "))
+                end
+            end
+
+            local function inspectBtn(label, b)
+                if not b then return end
+                table.insert(lines, string.format("-- %s (%s) Vis=%s --", label, b.ClassName, tostring(isGuiVisibleOnScreen(b))))
+                for _, sName in ipairs({ "MouseButton1Click", "MouseButton1Down", "MouseButton1Up", "Activated", "TouchTap", "InputBegan", "InputEnded" }) do
+                    local okS, s = pcall(function() return b[sName] end)
+                    if okS and s and fn_getconnections then
+                        local okC, conns = pcall(fn_getconnections, s)
+                        if okC and type(conns) == "table" and #conns > 0 then
+                            table.insert(lines, "  Signal " .. sName .. ": " .. #conns .. " conn(s)")
+                            if sName == "InputBegan" and fn_getupvalues then
+                                for ci, c in ipairs(conns) do
+                                    if type(c.Function) == "function" then
+                                        local okU, ups = pcall(fn_getupvalues, c.Function)
+                                        if okU and type(ups) == "table" then
+                                            local uParts = {}
+                                            for k, v in pairs(ups) do
+                                                table.insert(uParts, tostring(k) .. "=" .. typeof(v) .. "(" .. string.sub(tostring(v), 1, 28) .. ")")
+                                            end
+                                            table.insert(lines, "    Upvals[" .. ci .. "]: " .. table.concat(uParts, ", "))
+                                        end
+                                        if fn_getconstants then
+                                            local okK, ks = pcall(fn_getconstants, c.Function)
+                                            if okK and type(ks) == "table" then
+                                                local kParts = {}
+                                                for k, v in pairs(ks) do
+                                                    if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+                                                        table.insert(kParts, tostring(k) .. "=" .. tostring(v))
+                                                    end
+                                                end
+                                                table.insert(lines, "    Consts[" .. ci .. "]: " .. table.concat(kParts, ", "))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if keyF then
+                inspectBtn("KeyF", keyF)
+                inspectBtn("HitPad", keyF:FindFirstChild("HitPad"))
+                inspectBtn("Body", keyF:FindFirstChild("Body"))
+            end
+
+            local chud = pgui and pgui:FindFirstChild("CombatHUD")
+            local sb = chud and chud:FindFirstChild("SkillBar")
+            if sb and fn_decompile then
+                local okD, src = pcall(fn_decompile, sb)
+                table.insert(lines, "-- Decompiled CombatHUD.SkillBar (" .. tostring(okD) .. ") --")
+                table.insert(lines, okD and tostring(src) or tostring(src))
+            end
+
+            if fn_isfolder and fn_makefolder and not fn_isfolder("AI_GameDump") then
+                fn_makefolder("AI_GameDump")
+            end
+            fn_writefile("AI_GameDump/sbor_skill_debug.txt", table.concat(lines, "\n"))
+        end)
+    end)
+end
+
+-- Fire clean paired Touch InputBegan -> delayed SAME-object InputEnded + safe ref cleanup
 local function fireGuiPairedTouch(btn)
     if not isGuiVisibleOnScreen(btn) then return false end
     local okBeg, begSig = pcall(function() return btn.InputBegan end)
@@ -1082,12 +1253,16 @@ local function fireGuiPairedTouch(btn)
             if okU and uSig and hasSignalConns(uSig) then
                 fireSignalWithConns(uSig)
             end
+            releaseStuckInputRef(btn, sharedInp)
+            if par and par:IsA("GuiObject") then
+                releaseStuckInputRef(par, sharedInp)
+            end
         end)
     end)
     return true
 end
 
--- Button-only skill triggers (M1..M3); NEVER touches UserInputService getconnections
+-- Button-only skill triggers (M1..M4); NEVER touches UserInputService getconnections
 local function triggerSkillOrb(keyFrame, methodIdx)
     if not isGuiVisibleOnScreen(keyFrame) then return false end
     local pad = keyFrame:FindFirstChild("HitPad")
@@ -1095,19 +1270,43 @@ local function triggerSkillOrb(keyFrame, methodIdx)
         return (pad and fireGuiTapOnly(pad)) or false
     elseif methodIdx == 2 then
         return fireGuiTapOnly(keyFrame)
+    elseif methodIdx == 3 then
+        return (pad and fireGuiPairedTouch(pad)) or false
     else
-        if pad and fireGuiPairedTouch(pad) then return true end
         return fireGuiPairedTouch(keyFrame)
     end
 end
 
+local function isCharReadyForSkill()
+    local now = os.clock()
+    if (now - State.lastAttackTime) < 0.72 then
+        return false
+    end
+    local char = LocalPlayer.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            for _, tr in ipairs(hum:GetPlayingAnimationTracks()) do
+                local n = tr.Name
+                if n == "One" or n == "Two" or n == "Three" or n == "Four" or n == "Five" then
+                    if tr.IsPlaying and tr.TimePosition < (tr.Length * 0.85) then
+                        return false
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
 local function triggerSkillSafe()
     local now = os.clock()
-    if now - State.lastSkillPoll < 0.25 then
+    if now - State.lastSkillPoll < 0.16 then
         return false
     end
     State.lastSkillPoll = now
     if now < State.skillPressPendingUntil or now < State.skillBackoffUntil then
+        State.skillWaitingM1 = false
         return false
     end
 
@@ -1119,6 +1318,8 @@ local function triggerSkillSafe()
         if keyF then
             local readyF, detailF = inspectSkillOrb(keyF, "F")
             if not readyF then
+                State.skillWaitingM1 = false
+                State.skillPauseM1Until = 0
                 if detailF ~= "an" then
                     -- Cooldown confirmed: lock in the working button method
                     if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) <= 2.5 then
@@ -1127,23 +1328,36 @@ local function triggerSkillSafe()
                     State.skillFailCount = 0
                     State.skillBackoffUntil = 0
                 end
-            elseif now - State.lastSkillTime >= 0.80 then
-                -- If an M1 swing just started (<0.30s ago), pause next M1 briefly so F lands cleanly between swings
-                if (now - State.lastAttackTime) < 0.30 and State.skillFailCount < 2 then
-                    State.lastAttackTime = math.max(State.lastAttackTime, now + 0.18)
+            elseif now - State.lastSkillTime >= 0.85 then
+                -- Hold M1 briefly (only on early attempts) so F lands cleanly between sword swings
+                if State.skillFailCount < 2 and not isCharReadyForSkill() then
+                    if now >= State.skillPauseM1Until then
+                        -- Start a fresh bounded M1 pause window (max 0.80s wait)
+                        if (now - State.skillPauseM1Until) > 0.25 then
+                            State.skillPauseM1Until = now + 0.80
+                            State.skillWaitingM1 = true
+                            return false
+                        end
+                    else
+                        State.skillWaitingM1 = true
+                        return false
+                    end
                 end
+                State.skillWaitingM1 = false
 
-                -- Only rotate among button methods M1..M3; keep confirmed method locked unless it fails repeatedly
-                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 0.75 and (now - State.lastSkillFiredTime) <= 3.5 then
+                -- Rotate among button methods M1..M4 if previous attempt did not trigger cooldown
+                if State.lastSkillFiredTime > 0 and (now - State.lastSkillFiredTime) >= 0.80 and (now - State.lastSkillFiredTime) <= 3.5 then
                     State.skillFailCount = State.skillFailCount + 1
-                    if not State.skillConfirmedMethod then
-                        State.skillMethodIdx = (State.skillMethodIdx % 3) + 1
-                    elseif State.skillFailCount >= 4 then
+                    if State.skillFailCount >= 2 then
                         State.skillConfirmedMethod = nil
-                        State.skillMethodIdx = (State.skillMethodIdx % 3) + 1
+                        State.skillMethodIdx = (State.skillMethodIdx % 4) + 1
+                    end
+                    if State.skillFailCount == 3 then
+                        dumpSkillDiagnosticOnce(keyF, "Press retry #3 still ready")
                     end
                     if State.skillFailCount >= 5 then
                         State.skillBackoffUntil = now + 2.0
+                        State.skillPauseM1Until = 0
                         State.skillFailCount = 0
                         return false
                     end
@@ -1151,13 +1365,14 @@ local function triggerSkillSafe()
 
                 State.lastSkillTime = now
                 local startM = State.skillConfirmedMethod or State.skillMethodIdx
-                if startM < 1 or startM > 3 then startM = 1 end
-                for step = 0, 2 do
-                    local m = ((startM - 1 + step) % 3) + 1
+                if startM < 1 or startM > 4 then startM = 1 end
+                for step = 0, 3 do
+                    local m = ((startM - 1 + step) % 4) + 1
                     if triggerSkillOrb(keyF, m) then
                         State.skillMethodIdx = m
                         State.lastSkillFiredTime = now
-                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.22)
+                        State.skillPauseM1Until = now + 0.30
+                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.25)
                         return true
                     end
                 end
@@ -1174,7 +1389,7 @@ local function triggerSkillSafe()
                     local pad = kf:FindFirstChild("HitPad")
                     if (pad and fireGuiTapOnly(pad)) or fireGuiTapOnly(kf) then
                         State.lastSkillFiredTime = now
-                        State.lastAttackTime = math.max(State.lastAttackTime, now + 0.20)
+                        State.skillPauseM1Until = math.max(State.skillPauseM1Until, now + 0.25)
                         return true
                     end
                 end
@@ -2269,7 +2484,7 @@ local function stepSafeFarm(dt)
         if distToMob <= atkRangeEff then
             local now = os.clock()
             if Config.autoSkill then triggerSkillSafe() end
-            if now - State.lastAttackTime >= State.nextAttackDelay then
+            if now >= State.skillPauseM1Until and now - State.lastAttackTime >= State.nextAttackDelay then
                 State.lastAttackTime = now
                 State.nextAttackDelay = 0.36 + math.random() * 0.14
                 triggerRealAttack(hum)
@@ -2303,7 +2518,7 @@ local function stepSafeFarm(dt)
 
         local now = os.clock()
         if Config.autoSkill then triggerSkillSafe() end
-        if now - State.lastAttackTime >= State.nextAttackDelay then
+        if now >= State.skillPauseM1Until and now - State.lastAttackTime >= State.nextAttackDelay then
             State.lastAttackTime = now
             State.nextAttackDelay = 0.36 + math.random() * 0.14
             triggerRealAttack(hum)
@@ -3652,10 +3867,13 @@ task.spawn(function()
                     local readyF, detailF = inspectSkillOrb(keyF, "F")
                     if os.clock() - State.lastSkillFiredTime < 1.1 then
                         State.skillStatusSub.Text = string.format("Nut F: DA BAM (M%d)!", State.skillMethodIdx)
+                    elseif State.skillWaitingM1 then
+                        State.skillStatusSub.Text = string.format("Nut F: Cho dut don M1 de ra F (M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
                     elseif os.clock() < State.skillBackoffUntil then
-                        State.skillStatusSub.Text = string.format("Nut F: Tam nghi 2.5s (giu cam ung) | M%d", State.skillMethodIdx)
+                        local errHint = (State.skillLastErr ~= "") and (" | Err:" .. string.sub(State.skillLastErr, 1, 24)) or ""
+                        State.skillStatusSub.Text = string.format("Nut F: Tam nghi 2s | M%d%s", State.skillMethodIdx, errHint)
                     elseif readyF then
-                        State.skillStatusSub.Text = string.format("Nut F: SANG (san sang M%d)", State.skillMethodIdx)
+                        State.skillStatusSub.Text = string.format("Nut F: SANG (san sang M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
                     elseif detailF == "an" then
                         State.skillStatusSub.Text = "Nut F: Dang an (chua rut kiem/UI)"
                     else
