@@ -355,6 +355,7 @@ local function sendDiscordWebhook(bossInfo, isTest)
 
     local payload = {
         username = "BF Boss Notifier",
+        content = "```lua\n" .. joinLua .. "\n```",
         embeds = {
             {
                 title = title,
@@ -401,11 +402,15 @@ local function queueReload()
         or queue_on_teleport
         or queueonteleport
     if type(qFn) ~= "function" then return end
+    local prefix = ""
+    if trim(Config.webhookUrl) ~= "" then
+        prefix = string.format("_G.BF_WEBHOOK=%q;", trim(Config.webhookUrl))
+    end
     local code
     if type(readfile) == "function" and type(isfile) == "function" and safeCall(isfile, "bf_boss_notify.lua") then
-        code = 'loadstring(readfile("bf_boss_notify.lua"))()'
+        code = prefix .. 'loadstring(readfile("bf_boss_notify.lua"))()'
     else
-        code = string.format('loadstring(game:HttpGet("%s"))()', RAW_SCRIPT_URL)
+        code = prefix .. string.format('loadstring(game:HttpGet("%s"))()', RAW_SCRIPT_URL)
     end
     pcall(qFn, code)
 end
@@ -485,10 +490,13 @@ end
 
 -- Build Compact Mobile UI (<= 318px wide)
 loadConfig()
-if type(writefile) == "function" then
-    pcall(function()
-        -- keep local copy only if user did not disable; noop if read-only
-    end)
+if type(_G.BF_WEBHOOK) == "string" and trim(_G.BF_WEBHOOK) ~= "" then
+    Config.webhookUrl = trim(_G.BF_WEBHOOK)
+    saveConfig()
+end
+if type(_G.BF_AUTO_HOP) == "boolean" then
+    Config.autoHop = _G.BF_AUTO_HOP
+    saveConfig()
 end
 
 local uiRoot = (type(gethui) == "function" and safeCall(gethui)) or CoreGui or LocalPlayer:FindFirstChildOfClass("PlayerGui")
