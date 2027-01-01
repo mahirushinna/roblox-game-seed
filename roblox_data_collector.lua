@@ -1,9 +1,9 @@
 --[[
-    Roblox Game Data Collector v4.0 UNIVERSAL (Executor Inspector)
+    Roblox Game Data Collector v4.1 UNIVERSAL (Executor Inspector)
     Target: Luau / Roblox Client Executors (Mobile & PC) - All Genres
     Output: <ExecutorWorkspace>/AI_GameDump/<PlaceId>_<GameName>/
       - 00_env_and_game.json        (Place, Executor, UNC capabilities)
-      - 01_services_tree.txt        (Bounded tree of ReplicatedStorage, Workspace, CurrentCamera, PlayerGui, StarterPack, Lighting, Tags)
+      - 01_services_tree.txt        (Bounded tree + ALL RemoteEvent/Function inventory + Tags)
       - 02_remotes_log.jsonl        (C->S & S->C Remote traffic + [MARK] bookmarks)
       - 02_remotes_summary.json     (Deduplicated remote signatures, hit counts, callers)
       - 03_player_and_entities.json (Character rig, Tools, Stats, UIs, Teams, Vehicles, grouped NPC/Prompt/Click/Touch templates)
@@ -477,11 +477,12 @@ local function dumpInstanceTree(root, maxDepth, maxChildren)
         local ok, children = pcall(function() return inst:GetChildren() end)
         if not ok then return end
 
+        local limit = (depth == 0 and maxChildren < 100) and math.max(maxChildren, 90) or maxChildren
         local shown = 0
         for _, child in ipairs(children) do
             shown += 1
-            if shown > maxChildren then
-                table.insert(lines, string.format("%s  ... (+%d more children)", indent, #children - maxChildren))
+            if shown > limit then
+                table.insert(lines, string.format("%s  ... (+%d more children)", indent, #children - limit))
                 break
             end
             walk(child, depth + 1)
@@ -516,6 +517,38 @@ local function collectServicesTree()
             table.insert(sections, "")
         end
     end
+
+    -- Full RemoteEvent / RemoteFunction / UnreliableRemoteEvent Inventory (untruncated by folder child caps)
+    local remoteList = {}
+    local remoteSeen = {}
+    local function scanRemotes(root, capNodes)
+        if not root then return end
+        local n = 0
+        for _, inst in ipairs(root:GetDescendants()) do
+            n += 1
+            if n % 450 == 0 then task.wait() end
+            if capNodes and n > capNodes then break end
+            if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("UnreliableRemoteEvent") then
+                if not remoteSeen[inst] and #remoteList < 400 then
+                    remoteSeen[inst] = true
+                    table.insert(remoteList, string.format("  [%s] %s", inst.ClassName, safeFullName(inst)))
+                end
+            end
+        end
+    end
+    scanRemotes(ReplicatedStorage)
+    scanRemotes(ReplicatedFirst)
+    scanRemotes(Lighting)
+    scanRemotes(StarterPack)
+    scanRemotes(LocalPlayer, 2500)
+    scanRemotes(workspace, 3000)
+    table.sort(remoteList)
+    State.discoveredRemotes = remoteList
+    table.insert(sections, "=== ALL DISCOVERED REMOTES (" .. #remoteList .. ") ===")
+    for _, line in ipairs(remoteList) do
+        table.insert(sections, line)
+    end
+    table.insert(sections, "")
 
     -- CollectionService Tags
     local tagsOk, tags = pcall(function() return CollectionService:GetAllTags() end)
@@ -852,16 +885,17 @@ local GC_CONFIG_KEYS = {
     -- Combat / FPS
     "Damage", "Cooldown", "Range", "Speed", "WalkSpeed", "MaxHealth", "Ammo", "FireRate",
     "Hitbox", "Spread", "Recoil", "ReloadTime", "ClipSize", "CritChance", "AttackSpeed",
-    -- Simulator / Tycoon / Pet / Economy / RNG
+    -- RPG / Anime / Simulator / Tycoon / Pet / Economy / RNG
     "Price", "Cost", "Multiplier", "Income", "Reward", "Luck", "HatchTime", "DropRate",
     "Rarity", "Weight", "Chance", "Rebirth", "Capacity", "Upgrade", "Value",
+    "Beli", "Fragments", "Level", "Mastery", "ReqLevel", "Requirement", "Quest", "Drops", "Exp",
     -- Movement / Vehicle / Physics
-    "JumpPower", "MaxSpeed", "Torque", "Horsepower", "Fuel", "Stamina", "Duration", "Delay"
+    "JumpPower", "MaxSpeed", "Torque", "Horsepower", "Fuel", "Stamina", "Duration", "Delay", "WaitTime"
 }
 local GC_AC_KEYWORDS = {
     "namecallinstance", "indexinstance", "newindexinstance", "namecall", "detector",
-    "anticheat", "cheat", "kick", "ban", "exploit", "speedhack",
-    "fly", "noclip", "teleport", "tamper", "detected", "flag"
+    "anticheat", "anti_cheat", "cheat", "kick", "ban", "exploit", "speedhack",
+    "fly", "noclip", "teleport", "tamper", "detected", "flag", "sanity"
 }
 
 -- Collect interesting config tables & AC-keyword functions from one GC entry
@@ -1815,6 +1849,9 @@ local function generateAIBrief(envReport, entityData, acData)
     table.insert(lines, "## Scripts & Anti-Cheat Signals")
     table.insert(lines, string.format("- Scripts: PlayerScripts=`%d`, PlayerGui=`%d`, Backpack=`%d`, Char=`%d`, StarterPack=`%d`, Lighting=`%d`, ReplicatedFirst=`%d`, ReplicatedStorage=`%d`",
         #acData.scripts.PlayerScripts, #acData.scripts.PlayerGui, #(acData.scripts.Backpack or {}), #(acData.scripts.Character or {}), #(acData.scripts.StarterPack or {}), #(acData.scripts.Lighting or {}), #acData.scripts.ReplicatedFirst, #acData.scripts.ReplicatedStorage))
+    if State.discoveredRemotes and #State.discoveredRemotes > 0 then
+        table.insert(lines, string.format("- Discovered Remotes Inventory: `%d` (full list in `01_services_tree.txt`)", #State.discoveredRemotes))
+    end
     for sig, info in pairs(acData.antiCheatAudit) do
         table.insert(lines, string.format("- Signal `%s`: `%d` connections | `%s`",
             sig, info.count, jsonEncodeSafe(info.sample)))
@@ -1929,11 +1966,35 @@ local PRIORITY_SCRIPT_PATTERNS = {
     "dialog", "npc", "interact", "prompt", "inventory", "equip", "trade", "input"
 }
 
-local function isPriorityScriptName(name)
+local JUNK_PATH_PATTERNS = {
+    "localizationdata", "localization.", ".locales.", ".translations.",
+    "spritesheet", ".packages.", "._index.", ".react.", ".roact.", ".fusion.",
+    ".cmdr.", ".stories.", ".storybook", "playermodule.", "chatscript.", "bubblechat.",
+    "cameramodule.", "controlmodule."
+}
+
+local function isJunkScriptPath(fullPath, name)
+    local lowName = string.lower(tostring(name or ""))
+    if lowName:sub(-4) == ".png" or lowName:sub(-6) == ".story" or lowName:sub(-5) == ".spec" or lowName == "types" then
+        return true
+    end
+    local lowPath = string.lower(tostring(fullPath or ""))
+    for _, pat in ipairs(JUNK_PATH_PATTERNS) do
+        if string.find(lowPath, pat, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isPriorityScriptName(name, fullPath)
     if LIB_UTILITY_SKIP[name] then return false end
-    local low = string.lower(tostring(name or ""))
+    local lowName = string.lower(tostring(name or ""))
+    local lowPath = string.lower(tostring(fullPath or name or ""))
     for _, pat in ipairs(PRIORITY_SCRIPT_PATTERNS) do
-        if string.find(low, pat, 1, true) then return true end
+        if string.find(lowName, pat, 1, true) or string.find(lowPath, pat, 1, true) then
+            return true
+        end
     end
     return false
 end
@@ -1945,42 +2006,52 @@ local function dumpClientScripts(statusCb, isAuto)
     end
     local priorityTargets, otherTargets = {}, {}
     local seenScr = {}
-    local function addScr(inst)
+    local skippedJunk = 0
+    local function addScr(inst, forcePriority)
         if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
             seenScr[inst] = true
-            if isPriorityScriptName(inst.Name) then
+            local fp = safeFullName(inst)
+            if isJunkScriptPath(fp, inst.Name) then
+                skippedJunk += 1
+                return
+            end
+            if forcePriority or isPriorityScriptName(inst.Name, fp) then
                 table.insert(priorityTargets, inst)
             else
                 table.insert(otherTargets, inst)
             end
         end
     end
-    local function gather(root)
+    local function gather(root, forcePriority)
         if not root then return end
+        local idx = 0
         for _, d in ipairs(root:GetDescendants()) do
-            addScr(d)
+            idx += 1
+            if idx % 600 == 0 then task.wait() end
+            addScr(d, forcePriority)
         end
     end
-    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-    gather(LocalPlayer:FindFirstChild("PlayerScripts"))
-    gather(LocalPlayer:FindFirstChildOfClass("Backpack"))
-    gather(LocalPlayer.Character)
-    gather(StarterPack)
-    gather(Lighting)
-    gather(ReplicatedFirst)
-    gather(ReplicatedStorage)
+    -- Gameplay-first order: Character -> Backpack -> StarterPack -> PlayerScripts -> PlayerGui -> ReplicatedStorage -> Lighting -> ReplicatedFirst -> NilInstances
+    gather(LocalPlayer.Character, true)
+    gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
+    gather(StarterPack, true)
+    gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
+    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
+    gather(ReplicatedStorage, false)
+    gather(Lighting, false)
+    gather(ReplicatedFirst, false)
     if not isAuto and fn_getnilinstances then
         local okN, nils = pcall(fn_getnilinstances)
         if okN and type(nils) == "table" then
             for _, inst in ipairs(nils) do
-                if typeof(inst) == "Instance" then addScr(inst) end
+                if typeof(inst) == "Instance" then addScr(inst, true) end
             end
         end
     end
 
     -- If un-dumped priority logic scripts exist, dump those first before general scripts
     local targets = (#priorityTargets > 0) and priorityTargets or otherTargets
-    local maxDump = math.min(#targets, (#priorityTargets > 0) and 35 or (isAuto and 25 or 60))
+    local maxDump = math.min(#targets, (#priorityTargets > 0) and 45 or (isAuto and 25 or 60))
     local baseDelay = isAuto and 0.60 or 0.45
     State.decompileIndex = State.decompileIndex or {}
     for i = 1, maxDump do
@@ -2090,7 +2161,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v4.0 UNIVERSAL | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v4.1 UNIVERSAL | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
@@ -2203,7 +2274,7 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "v4.0 UNIVERSAL ready (Safe S->C). Tap AC Bypass -> Spy for C->S"
+local customMsg = "v4.1 READY (Safe S->C). Tap Spy -> Do Action -> Dump"
 
 local function refreshStatusText()
     if State.isMinimized then return end
