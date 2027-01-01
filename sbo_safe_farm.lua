@@ -3532,6 +3532,9 @@ end
 -- =========================================================================
 -- 7. FLUENT DARK UI ("monica") — SIDEBAR + CARDS + TOGGLES + FLOAT PILL + [X]
 -- =========================================================================
+local UI = {}
+
+local function buildUiWindow()
 local guiRoot = (fn_gethui and safeCall(fn_gethui)) or safeCall(function() return CoreGui end) or LocalPlayer:WaitForChild("PlayerGui")
 local oldGui = guiRoot:FindFirstChild("MonicaSborHub")
 if oldGui then oldGui:Destroy() end
@@ -3960,9 +3963,32 @@ trackConn(UserInputService.InputEnded:Connect(function(inp)
     end
 end))
 
+UI.sg = sg
+UI.C = C
+UI.addCorner = addCorner
+UI.addStroke = addStroke
+UI.mainFrame = mainFrame
+UI.floatStroke = floatStroke
+UI.brandSub = brandSub
+UI.minBtn = minBtn
+UI.sidebar = sidebar
+UI.contentArea = contentArea
+UI.pageTitleLbl = pageTitleLbl
+UI.statusLbl = statusLbl
+UI.flyPad = flyPad
+end
+
 -- =========================================================================
 -- 8. TAB & FLUENT CARD BUILDERS
 -- =========================================================================
+local function buildUiTabs()
+local C = UI.C
+local addCorner = UI.addCorner
+local addStroke = UI.addStroke
+local sidebar = UI.sidebar
+local contentArea = UI.contentArea
+local pageTitleLbl = UI.pageTitleLbl
+local flyPad = UI.flyPad
 local TabPages = {}
 local TabButtons = {}
 
@@ -4707,6 +4733,16 @@ addToggleCard(pEsp, "ESP Quang / Material", "Hien vi tri khoang san & nguyen lie
         refreshMaterialEsp()
     end, 4)
 
+UI.switchTab = switchTab
+UI.infoSummarySub = infoSummarySub
+UI.infoLvSub = infoLvSub
+UI.bossDumpTitle = bossDumpTitle
+UI.bossDumpSub = bossDumpSub
+end
+
+buildUiWindow()
+buildUiTabs()
+
 -- =========================================================================
 -- 9. RUNTIME LOOPS, HIDE/SHOW & INTERNAL RELOAD CLEANUP
 -- =========================================================================
@@ -4744,7 +4780,7 @@ local function cleanup()
     table.clear(State.connections)
     for m, _ in pairs(State.espEntries) do destroyMobEsp(m) end
     clearMaterialEsp()
-    if sg then pcall(function() sg:Destroy() end) end
+    if UI.sg then pcall(function() UI.sg:Destroy() end) end
     env.__MONICA_SBOR_CLEANUP = nil
     env.__SBOR_SAFE_CLEANUP = nil
 end
@@ -4752,10 +4788,10 @@ end
 env.__MONICA_SBOR_CLEANUP = cleanup
 env.__SBOR_SAFE_CLEANUP = cleanup
 
-trackConn(minBtn.MouseButton1Click:Connect(function()
+trackConn(UI.minBtn.MouseButton1Click:Connect(function()
     State.menuVisible = false
-    mainFrame.Visible = false
-    floatStroke.Color = C.textSub
+    UI.mainFrame.Visible = false
+    UI.floatStroke.Color = UI.C.textSub
 end))
 
 -- Safe Noclip & Supine Hold Step (Stepped)
@@ -4836,14 +4872,14 @@ task.spawn(function()
         local hpTxt = (hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth))) or "--"
         local modeTag = Config.autoFarm and (Config.hitPosMode == "Underground" and "Farm:Under" or "Farm:Behind") or (Config.fly and "Fly" or "Idle")
 
-        brandSub.Text = string.format("T%d | Lv.%d | %s | %s", curFloor, lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
-        statusLbl.Text = string.format("T%d | HP:%s | Mobs:%d Boss:%d | %s", curFloor, hpTxt, mobCount, bossCount, State.statusMsg)
-        infoSummarySub.Text = string.format("Tang %d (%s) | Bypass: %s (%d fn / %d tbl | Kick:%s)", curFloor, curFloorName, State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
-        infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai: %d | Boss: %d%s", lv, exp, hpTxt, mobCount, bossCount, curFloor >= 2 and " | T2:XaBoss" or "")
-        bossDumpTitle.Text = string.format("Boss Tang %d (%s)", curFloor, curFloorName)
+        UI.brandSub.Text = string.format("T%d | Lv.%d | %s | %s", curFloor, lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
+        UI.statusLbl.Text = string.format("T%d | HP:%s | Mobs:%d Boss:%d | %s", curFloor, hpTxt, mobCount, bossCount, State.statusMsg)
+        UI.infoSummarySub.Text = string.format("Tang %d (%s) | Bypass: %s (%d fn / %d tbl | Kick:%s)", curFloor, curFloorName, State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
+        UI.infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai: %d | Boss: %d%s", lv, exp, hpTxt, mobCount, bossCount, curFloor >= 2 and " | T2:XaBoss" or "")
+        UI.bossDumpTitle.Text = string.format("Boss Tang %d (%s)", curFloor, curFloorName)
         local bossNote = (curCatalog and curCatalog.bossSummary) or "Auto IsBoss / BossFloor"
         local dodgeNote = State.bossSkillActive and (" | NE SKILL: " .. State.bossSkillReason) or ""
-        bossDumpSub.Text = string.format("%s | Live Boss: %d | Can Lv.%d%s", bossNote, bossCount, Config.bossMinLevel, dodgeNote)
+        UI.bossDumpSub.Text = string.format("%s | Live Boss: %d | Can Lv.%d%s", bossNote, bossCount, Config.bossMinLevel, dodgeNote)
         if State.gatherStatusSub then
             if not Config.gomQuai then
                 State.gatherStatusSub.Text = string.format("Tat | Kieu: %s (%dm)", Config.gomMode == "Vacuum" and "Hut Net" or "Du Quai", Config.gomRadius)
@@ -4898,7 +4934,7 @@ task.spawn(function()
     end
 end)
 
-switchTab("Farm")
+UI.switchTab("Farm")
 bindWorkspaceMobWatchers()
 task.spawn(function()
     runSafeAdonisBypass()
