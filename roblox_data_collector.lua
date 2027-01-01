@@ -1,5 +1,5 @@
 --[[
-    Roblox Game Data Collector v4.1 UNIVERSAL (Executor Inspector)
+    Roblox Game Data Collector v4.2 UNIVERSAL (Executor Inspector)
     Target: Luau / Roblox Client Executors (Mobile & PC) - All Genres
     Output: <ExecutorWorkspace>/AI_GameDump/<PlaceId>_<GameName>/
       - 00_env_and_game.json        (Place, Executor, UNC capabilities)
@@ -110,6 +110,8 @@ local State = {
     lastEntityScan = 0,
     isMinimized = false,
     decompiledSet = setmetatable({}, { __mode = "k" }),
+    decompiledPaths = {},
+    replicatedMobSamples = {},
     recentInteractions = {},
     staticLogicLines = {},
     remoteQueue = {},
@@ -521,7 +523,8 @@ local function collectServicesTree()
     -- Full RemoteEvent / RemoteFunction / UnreliableRemoteEvent Inventory (untruncated by folder child caps)
     local remoteList = {}
     local remoteSeen = {}
-    local function scanRemotes(root, capNodes)
+    local repMobs, repMobSeen = {}, {}
+    local function scanRemotes(root, capNodes, collectMobs)
         if not root then return end
         local n = 0
         for _, inst in ipairs(root:GetDescendants()) do
@@ -533,10 +536,21 @@ local function collectServicesTree()
                     remoteSeen[inst] = true
                     table.insert(remoteList, string.format("  [%s] %s", inst.ClassName, safeFullName(inst)))
                 end
+            elseif collectMobs and inst:IsA("Humanoid") and #repMobs < 80 then
+                local m = inst.Parent
+                if m and m:IsA("Model") and not repMobSeen[m] then
+                    repMobSeen[m] = true
+                    table.insert(repMobs, {
+                        name = m.Name,
+                        path = safeFullName(m),
+                        hp = inst.MaxHealth,
+                    })
+                end
             end
         end
     end
-    scanRemotes(ReplicatedStorage)
+    scanRemotes(ReplicatedStorage, nil, true)
+    State.replicatedMobSamples = repMobs
     scanRemotes(ReplicatedFirst)
     scanRemotes(Lighting)
     scanRemotes(StarterPack)
@@ -1822,8 +1836,14 @@ local function generateAIBrief(envReport, entityData, acData)
         table.insert(lines, string.format("- [Vehicle] `%s` (x%d) | MaxSpd: `%.0f` | Sample: `%s`", key, info.count, info.maxSpeed, info.samplePath))
     end
     local totals = entityData.interactableTotals or { prompts = 0, clicks = 0, touchables = 0, vehicles = 0 }
-    table.insert(lines, string.format("- Totals -> Prompts: `%d` | ClickDetectors: `%d` | TouchPads: `%d` | Vehicles: `%d`",
-        totals.prompts, totals.clicks, totals.touchables, totals.vehicles))
+    if State.replicatedMobSamples and #State.replicatedMobSamples > 0 then
+        for i, rm in ipairs(State.replicatedMobSamples) do
+            if i > 15 then break end
+            table.insert(lines, string.format("- [RepMob] `%s` (MaxHP: `%.0f`) | `%s`", rm.name, rm.hp or 0, rm.path))
+        end
+    end
+    table.insert(lines, string.format("- Totals -> Prompts: `%d` | ClickDetectors: `%d` | TouchPads: `%d` | Vehicles: `%d` | RepMobs: `%d`",
+        totals.prompts, totals.clicks, totals.touchables, totals.vehicles, State.replicatedMobSamples and #State.replicatedMobSamples or 0))
     table.insert(lines, "")
 
     -- Top Remotes Summary
@@ -1954,23 +1974,25 @@ local LIB_UTILITY_SKIP = {
 
 -- Universal multi-genre script name patterns (case-insensitive)
 local PRIORITY_SCRIPT_PATTERNS = {
-    "client", "controller", "manager", "handler", "network", "remote", "bridge", "packet",
-    "config", "data", "setting", "stat", "state", "anti", "detect", "security",
+    "client", "controller", "manager", "handler", "network", "remote", "bridge", "packet", "service",
+    "config", "data", "setting", "stat", "state", "anti", "detect", "security", "guide", "puzzle",
     "combat", "attack", "weapon", "gun", "shoot", "bullet", "recoil", "ammo", "reload",
-    "skill", "ability", "spell", "parry", "dash", "dodge", "hitbox", "cooldown", "movement",
-    "farm", "shop", "store", "buy", "sell", "upgrade", "rebirth", "prestige", "quest",
-    "egg", "hatch", "pet", "roll", "gacha", "spin", "crate", "drop", "loot", "craft",
+    "skill", "ability", "spell", "parry", "dash", "dodge", "hitbox", "cooldown", "movement", "boss", "enemy", "mob",
+    "farm", "shop", "store", "sale", "price", "stock", "buy", "sell", "upgrade", "rebirth", "prestige", "quest",
+    "egg", "hatch", "pet", "roll", "gacha", "spin", "crate", "drop", "loot", "craft", "fruit", "dealer",
     "tycoon", "dropper", "collector", "conveyor", "plot", "base", "tower", "wave",
-    "obby", "stage", "checkpoint", "door", "key", "puzzle", "monster",
+    "obby", "stage", "checkpoint", "door", "key", "monster",
     "vehicle", "car", "chassis", "drive", "fly", "fishing", "cast", "reel", "dig", "mine",
-    "dialog", "npc", "interact", "prompt", "inventory", "equip", "trade", "input"
+    "dialog", "npc", "interact", "prompt", "inventory", "equip", "trade", "input", "tool"
 }
 
 local JUNK_PATH_PATTERNS = {
     "localizationdata", "localization.", ".locales.", ".translations.",
     "spritesheet", ".packages.", "._index.", ".react.", ".roact.", ".fusion.",
     ".cmdr.", ".stories.", ".storybook", "playermodule.", "chatscript.", "bubblechat.",
-    "cameramodule.", "controlmodule."
+    "cameramodule.", "controlmodule.",
+    "housefx", "christmaslocal", "halloweenlocal", "easterlocal", "cutscene", ".puppet",
+    "ambientmusic", "battlemusic", "footsteps", "camerashake", "boxanimation", "animateentrance"
 }
 
 local function isJunkScriptPath(fullPath, name)
@@ -1999,29 +2021,82 @@ local function isPriorityScriptName(name, fullPath)
     return false
 end
 
-local function dumpClientScripts(statusCb, isAuto)
+local function getFolderGroupKey(fullPath)
+    local segs = {}
+    for s in string.gmatch(tostring(fullPath or ""), "[^%.]+") do
+        table.insert(segs, s)
+        if #segs >= 4 then break end
+    end
+    if segs[1] == "Players" and #segs >= 4 then
+        return segs[3] .. "." .. segs[4]
+    elseif segs[1] == "Workspace" and #segs >= 3 then
+        return segs[1] .. "." .. segs[2]
+    elseif #segs >= 2 then
+        return segs[1] .. "." .. segs[2]
+    end
+    return tostring(segs[1] or "Other")
+end
+
+local function dumpClientScripts(statusCb, isAuto, filterRaw)
     if not fn_decompile then
         if statusCb then statusCb("No decompile() on this executor") end
         return
     end
-    local priorityTargets, otherTargets = {}, {}
+
+    -- Optional comma-separated keyword filter from HUD textbox (e.g. "Shop,SaleService,Net")
+    local filterTerms = {}
+    if type(filterRaw) == "string" then
+        local trimmed = filterRaw:match("^%s*(.-)%s*$")
+        if #trimmed > 0 then
+            for part in string.gmatch(trimmed, "[^,]+") do
+                local t = string.lower((part:match("^%s*(.-)%s*$") or ""))
+                if #t > 0 then table.insert(filterTerms, t) end
+            end
+        end
+    end
+
+    local tier1Targets, tier2Targets, otherTargets = {}, {}, {}
+    local folderCounts = {}
     local seenScr = {}
     local skippedJunk = 0
+
+    local function matchesFilter(lowFp)
+        for _, term in ipairs(filterTerms) do
+            if string.find(lowFp, term, 1, true) then return true end
+        end
+        return false
+    end
+
     local function addScr(inst, forcePriority)
         if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
             seenScr[inst] = true
             local fp = safeFullName(inst)
+            if State.decompiledPaths[fp] then return end
             if isJunkScriptPath(fp, inst.Name) then
                 skippedJunk += 1
                 return
             end
+            if #filterTerms > 0 then
+                if matchesFilter(string.lower(fp)) then
+                    table.insert(tier1Targets, inst)
+                end
+                return
+            end
             if forcePriority or isPriorityScriptName(inst.Name, fp) then
-                table.insert(priorityTargets, inst)
+                local gKey = getFolderGroupKey(fp)
+                local curCnt = folderCounts[gKey] or 0
+                if curCnt < 4 or forcePriority then
+                    folderCounts[gKey] = curCnt + 1
+                    table.insert(tier1Targets, inst)
+                else
+                    table.insert(tier2Targets, inst)
+                end
             else
                 table.insert(otherTargets, inst)
             end
         end
     end
+
     local function gather(root, forcePriority)
         if not root then return end
         local idx = 0
@@ -2031,13 +2106,14 @@ local function dumpClientScripts(statusCb, isAuto)
             addScr(d, forcePriority)
         end
     end
-    -- Gameplay-first order: Character -> Backpack -> StarterPack -> PlayerScripts -> PlayerGui -> ReplicatedStorage -> Lighting -> ReplicatedFirst -> NilInstances
+
+    -- Gameplay & ReplicatedStorage-first order so core modules dump before UI/event scripts
     gather(LocalPlayer.Character, true)
     gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
     gather(StarterPack, true)
+    gather(ReplicatedStorage, false)
     gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
     gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
-    gather(ReplicatedStorage, false)
     gather(Lighting, false)
     gather(ReplicatedFirst, false)
     if not isAuto and fn_getnilinstances then
@@ -2049,15 +2125,22 @@ local function dumpClientScripts(statusCb, isAuto)
         end
     end
 
-    -- If un-dumped priority logic scripts exist, dump those first before general scripts
-    local targets = (#priorityTargets > 0) and priorityTargets or otherTargets
-    local maxDump = math.min(#targets, (#priorityTargets > 0) and 45 or (isAuto and 25 or 60))
+    local finalTargets = {}
+    for _, inst in ipairs(tier1Targets) do table.insert(finalTargets, inst) end
+    for _, inst in ipairs(tier2Targets) do table.insert(finalTargets, inst) end
+    if #finalTargets == 0 and #filterTerms == 0 then
+        for _, inst in ipairs(otherTargets) do table.insert(finalTargets, inst) end
+    end
+
+    local maxDump = math.min(#finalTargets, (#filterTerms > 0) and 60 or (isAuto and 25 or 45))
     local baseDelay = isAuto and 0.60 or 0.45
     State.decompileIndex = State.decompileIndex or {}
     for i = 1, maxDump do
         if State.unloaded then break end
-        local scr = targets[i]
+        local scr = finalTargets[i]
+        local fullPath = safeFullName(scr)
         State.decompiledSet[scr] = true
+        State.decompiledPaths[fullPath] = true
         if statusCb then
             statusCb(string.format("Smart Dump %d/%d: %s", i, maxDump, scr.Name))
         end
@@ -2065,7 +2148,6 @@ local function dumpClientScripts(statusCb, isAuto)
         local ok, src = pcall(fn_decompile, scr)
         local dt = os.clock() - t0
         if ok and type(src) == "string" and #src > 0 then
-            local fullPath = safeFullName(scr)
             local safePath = buildScriptFileName(fullPath)
             local relFile = "decompiled/" .. safePath .. ".lua"
             writeDumpFile(relFile, "-- Path: " .. fullPath .. "\n" .. src)
@@ -2085,7 +2167,12 @@ local function dumpClientScripts(statusCb, isAuto)
     writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
     State.dirtyBrief = true
     if statusCb then
-        statusCb(string.format("Dumped %d (+%d left) | Logic: %d", State.stats.decompiled, #targets - maxDump + (#priorityTargets > 0 and #otherTargets or 0), #State.staticLogicLines))
+        local left = (#finalTargets - maxDump) + ((#tier1Targets > 0 or #tier2Targets > 0) and #otherTargets or 0)
+        if #filterTerms > 0 and maxDump == 0 then
+            statusCb("Filter 0 match (cleared/junk)")
+        else
+            statusCb(string.format("Dumped %d (+%d left) | Logic: %d", State.stats.decompiled, math.max(0, left), #State.staticLogicLines))
+        end
     end
 end
 
@@ -2161,7 +2248,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(1, -70, 1, 0)
 titleLbl.Position = UDim2.new(0, 10, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "AI Probe v4.1 UNIVERSAL | " .. tostring(game.PlaceId)
+titleLbl.Text = "AI Probe v4.2 UNIVERSAL | " .. tostring(game.PlaceId)
 titleLbl.TextColor3 = Color3.fromRGB(230, 236, 245)
 titleLbl.Font = Enum.Font.Code
 titleLbl.TextSize = 13
@@ -2218,7 +2305,7 @@ local noteBox = Instance.new("TextBox")
 noteBox.Size = UDim2.new(0.65, -4, 0, 28)
 noteBox.Position = UDim2.new(0, 0, 0, 58)
 noteBox.BackgroundColor3 = Color3.fromRGB(30, 35, 48)
-noteBox.PlaceholderText = "Tag action (e.g. Attack, Buy)"
+noteBox.PlaceholderText = "Tag action OR Filter Dump (Shop,Net)"
 noteBox.Text = ""
 noteBox.TextColor3 = Color3.fromRGB(235, 240, 250)
 noteBox.PlaceholderColor3 = Color3.fromRGB(120, 130, 150)
@@ -2274,7 +2361,7 @@ footerLbl.TextXAlignment = Enum.TextXAlignment.Left
 footerLbl.TextTruncate = Enum.TextTruncate.AtEnd
 footerLbl.Parent = body
 
-local customMsg = "v4.1 READY (Safe S->C). Tap Spy -> Do Action -> Dump"
+local customMsg = "v4.2 READY (Safe S->C). Spy -> Mark -> Dump"
 
 local function refreshStatusText()
     if State.isMinimized then return end
@@ -2328,6 +2415,7 @@ end))
 
 trackConn(markBtn.MouseButton1Click:Connect(function()
     local tag = noteBox.Text ~= "" and noteBox.Text or "ManualMark"
+    noteBox.Text = ""
     addBookmark(tag)
     customMsg = "Marked: " .. tag
     refreshStatusText()
@@ -2424,11 +2512,12 @@ trackConn(gcScanBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConn(decompBtn.MouseButton1Click:Connect(function()
+    local filterText = noteBox.Text
     task.spawn(function()
         dumpClientScripts(function(msg)
             customMsg = msg
             refreshStatusText()
-        end, false)
+        end, false, filterText)
     end)
 end))
 
