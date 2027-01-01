@@ -1,10 +1,11 @@
 --[[
-    monica | SBO:R Safe Hub v3.1
+    monica | SBO:R Safe Hub v3.2
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
-    - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
-    - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather + 120 st/s Fly + Underground 3.5-20m
-    - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Full Combat & DamageMob Diagnostic (sbor_combat_debug.txt)
-    - Safe Move Speed assist + Boss Scanner & Auto Boss by Player Level + Shop Tele + ESP + Fly + Safe Noclip
+    - Auto Floor Check (Tang 1: 4733293382 | Tang 2: 4734865416 + GameLoader/LastFloor)
+    - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather + Underground 3.5-20m
+    - Tang 2 Auto Farm: di toi khu Boss nhung uu tien farm quai XA Boss nhat + Ne Skill Boss (+3-4m)
+    - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Full Combat Diagnostic (sbor_combat_debug.txt)
+    - Safe Move Speed assist + Floor-Aware Boss Scanner, Shop/Cole's Cuts Tele, Waypoints, ESP, Fly & Noclip
 ]]
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -20,6 +21,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local CollectionService = game:GetService("CollectionService")
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -69,7 +71,30 @@ local MOVE_SPEED_PRESETS = {
 }
 local FIELD_SEARCH_ORDER = { 3, 4, 5, 6, 7, 8, 9, 10, 1, 2 }
 
--- Known Boss data verified from Floor 1 dump (Map.Quest Props.README & InteractEffects)
+-- Floor PlaceId catalog verified from F1 (4733293382) & F2 (4734865416) dumps
+local FLOOR_CATALOG = {
+    [1] = {
+        num = 1,
+        name = "Town of Beginnings",
+        placeId = 4733293382,
+        defaultWp = 3,
+        bossSummary = "Fierce Bull (1519,-2421) | Illfang (IsBoss)",
+    },
+    [2] = {
+        num = 2,
+        name = "Swordsman Fields",
+        placeId = 4734865416,
+        defaultWp = 1,
+        bossSummary = "BossFloor / Miniboss / Lord Slug (IsBoss)",
+    },
+}
+
+local PLACE_ID_TO_FLOOR = {
+    [4733293382] = 1,
+    [4734865416] = 2,
+}
+
+-- Known Boss data verified from Floor 1 & Floor 2 dumps (Map.Quest Props, CraftingRecipes, Interactions)
 local KNOWN_BOSSES = {
     {
         name = "Fierce Bulbous Bull",
@@ -84,6 +109,13 @@ local KNOWN_BOSSES = {
         recLevel = 12,
         padPos = nil,
         note = "Floor 1 Boss (IsBoss auto-detect)",
+    },
+    {
+        name = "Floor 2 Boss / Miniboss",
+        floor = 2,
+        recLevel = 12,
+        padPos = nil,
+        note = "Floor 2 BossFloor / Miniboss / Auto IsBoss",
     },
 }
 
@@ -109,6 +141,8 @@ local Config = {
     moveMode = "FlyNoclip",   -- "FlyNoclip" | "Walk"
     hitPosMode = "Behind",    -- "Behind" | "Underground"
     underDepth = 7.5,
+    bossSkillDodge = true,
+    bossSkillExtraDepth = 3.5,
     standOffset = 4.5,
     farmRange = 3000,
     encounterRadius = 115,
@@ -145,8 +179,12 @@ local State = {
     targetIsBoss = false,
     goFieldActive = false,
     goBossPadActive = false,
+    goBossDoorActive = false,
     goShopActive = false,
     lastBossPadTry = 0,
+    bossTargets = {},
+    bossIdx = 1,
+    bossTargetSub = nil,
     shopTargets = {},
     shopIdx = 1,
     shopSummarySub = nil,
@@ -203,8 +241,21 @@ local State = {
     bossRouteStartPos = nil,
     bossRouteLeg = "ToBoss",
     cachedMapBossPos = nil,
+    cachedMapBossName = nil,
     cachedMapBossFloor = nil,
     cachedMapBossTs = 0,
+    bossWatchedModel = nil,
+    bossWatchConns = {},
+    bossAttackAnimIds = {},
+    bossActiveTracks = {},
+    bossActiveFx = {},
+    bossSignalUntil = 0,
+    bossSkillActive = false,
+    bossSkillReason = "",
+    bossSkillHoldUntil = 0,
+    globalFxConns = {},
+    detectedFloor = 1,
+    detectedFloorName = "Town of Beginnings",
     lastMoveTime = 0,
     lastJumpCheck = 0,
     lastPos = nil,
@@ -396,8 +447,13 @@ local function resolveMobMeta(model, forceRefresh)
     end
 
     local isBoss = false
+    local isMiniBoss = false
     if model:FindFirstChild("IsBoss") ~= nil or model:GetAttribute("IsBoss") == true then
         isBoss = true
+    end
+    if model:FindFirstChild("IsMiniBoss") ~= nil or model:GetAttribute("IsMiniBoss") == true or model:GetAttribute("BossKit") ~= nil then
+        isBoss = true
+        isMiniBoss = true
     end
 
     local resolvedName = nil
@@ -408,6 +464,10 @@ local function resolveMobMeta(model, forceRefresh)
     if cfg then
         if cfg:GetAttribute("IsBoss") == true or cfg:FindFirstChild("IsBoss") ~= nil then
             isBoss = true
+        end
+        if cfg:GetAttribute("IsMiniBoss") == true or cfg:FindFirstChild("IsMiniBoss") ~= nil or cfg:GetAttribute("BossKit") ~= nil then
+            isBoss = true
+            isMiniBoss = true
         end
         for _, attrKey in ipairs({ "DisplayName", "MobName", "EnemyName", "Name", "Title" }) do
             local v = cfg:GetAttribute(attrKey)
@@ -468,20 +528,21 @@ local function resolveMobMeta(model, forceRefresh)
     end
 
     local lowerName = string.lower(resolvedName)
-    if string.find(lowerName, "fierce", 1, true)
-        or string.find(lowerName, "boss", 1, true)
-        or string.find(lowerName, "illfang", 1, true)
-        or string.find(lowerName, "kobold lord", 1, true)
-        or string.find(lowerName, "lord slug", 1, true)
-        or string.find(lowerName, "stallord", 1, true)
-        or string.find(lowerName, "xrphan", 1, true) then
-        isBoss = true
+    for _, kw in ipairs({
+        "fierce", "boss", "miniboss", "illfang", "kobold lord",
+        "lord slug", "stallord", "xrphan", "vesper", "morrow", "gorgemaw", "danse", "lich",
+    }) do
+        if string.find(lowerName, kw, 1, true) then
+            isBoss = true
+            break
+        end
     end
 
     local meta = {
         name = resolvedName,
         level = resolvedLevel,
         isBoss = isBoss,
+        isMiniBoss = isMiniBoss,
         ts = os.clock(),
     }
     State.mobMetaCache[model] = meta
@@ -681,9 +742,10 @@ end
 -- =========================================================================
 local function isNoclipNeeded()
     if Config.noclip or Config.fly then return true end
-    if (Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
+    if (Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goBossDoorActive or State.goShopActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
         return true
     end
+    if State.bossSkillActive then return true end
     if Config.autoFarm and Config.gomQuai and Config.gomMode == "AggroLure" then
         return true
     end
@@ -1434,6 +1496,40 @@ local function getWaypointPart(idx)
     return nil
 end
 
+local function getAvailableWaypointIndices()
+    local list = {}
+    for i = 0, 15 do
+        if getWaypointPart(i) then
+            table.insert(list, i)
+        end
+    end
+    if #list == 0 then
+        for i = 1, 10 do
+            table.insert(list, i)
+        end
+    end
+    return list
+end
+
+local function getValidWaypointIdx(preferField)
+    local list = getAvailableWaypointIndices()
+    for _, idx in ipairs(list) do
+        if idx == Config.waypointIdx and getWaypointPart(idx) then
+            return idx
+        end
+    end
+    if preferField then
+        for _, idx in ipairs(list) do
+            if idx >= 1 then
+                Config.waypointIdx = idx
+                return idx
+            end
+        end
+    end
+    Config.waypointIdx = list[1] or 1
+    return Config.waypointIdx
+end
+
 local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly, speedOverride)
     local myPos = root.Position
     if not forceFly and Config.moveMode == "Walk" then
@@ -1505,7 +1601,7 @@ end
 local function stepSafeMoveSpeed(dt)
     local preset = MOVE_SPEED_PRESETS[Config.moveSpeedIdx]
     if not preset or preset.extra <= 0 then return end
-    if Config.fly or Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive then return end
+    if Config.fly or Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goBossDoorActive or State.goShopActive then return end
 
     local char, root, hum = getCharRootHum()
     if not char or not root or not hum or hum.Health <= 0 then return end
@@ -1544,83 +1640,42 @@ local function scanLiveBosses()
     return found
 end
 
-local function findBestMob(playerPos, maxDistOverride)
-    local mobsFolder = workspace:FindFirstChild("Mobs")
-    if not mobsFolder then return nil, false end
+local function getCurrentFloorInfo()
+    local floorNum = PLACE_ID_TO_FLOOR[game.PlaceId]
+    local floorName = nil
 
-    local lv = getPlayerLevelExp()
-    local allowBossSeek = Config.autoBoss and (lv >= Config.bossMinLevel)
-    local searchCap = maxDistOverride or Config.farmRange
-
-    -- 1. Priority: Live Boss ONLY when Auto Boss is enabled and Level >= bossMinLevel
-    if allowBossSeek then
-        local bosses = scanLiveBosses()
-        if #bosses > 0 then
-            table.sort(bosses, function(a, b)
-                return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
-            end)
-            State.currentTarget = bosses[1].model
-            State.targetIsBoss = true
-            return bosses[1].model, true
-        end
-    end
-
-    -- 2. Keep locked normal target if still alive, non-Boss (unless allowBossSeek), and in range
-    if State.currentTarget and isMobAliveModel(State.currentTarget) then
-        local meta = resolveMobMeta(State.currentTarget, false)
-        if not meta.isBoss or allowBossSeek then
-            local tRoot = getMobRootAndHum(State.currentTarget)
-            if tRoot and (tRoot.Position - playerPos).Magnitude <= searchCap * 1.25 then
-                State.targetIsBoss = meta.isBoss
-                return State.currentTarget, meta.isBoss
-            end
-        end
-    end
-    State.currentTarget = nil
-
-    local filter = string.lower((Config.targetFilter or ""):match("^%s*(.-)%s*$") or "")
-    local bestMob, bestDist, bestBoss = nil, searchCap, false
-    for _, mob in ipairs(mobsFolder:GetChildren()) do
-        if isMobAliveModel(mob) then
-            local meta = resolveMobMeta(mob, false)
-            -- Strictly ignore Bosses when Auto Boss is OFF or under bossMinLevel
-            if allowBossSeek or not meta.isBoss then
-                local clean = string.lower(meta.name)
-                if filter == "" or string.find(clean, filter, 1, true) then
-                    local mRoot = getMobRootAndHum(mob)
-                    if mRoot then
-                        local d = (mRoot.Position - playerPos).Magnitude
-                        if d < bestDist then
-                            bestDist = d
-                            bestMob = mob
-                            bestBoss = meta.isBoss
-                        end
-                    end
-                end
-            end
-        end
-    end
-    State.currentTarget = bestMob
-    State.targetIsBoss = bestBoss
-    return bestMob, bestBoss
-end
-
--- =========================================================================
--- 5B. SHOP & MERCHANT NPC SCANNER + RESOLVER
--- =========================================================================
-local function getCurrentFloorNum()
     local gl = workspace:FindFirstChild("GameLoader")
     local opts = gl and gl:FindFirstChild("Options")
     local fl = opts and opts:FindFirstChild("Floor")
-    if fl and tonumber(fl.Value) and tonumber(fl.Value) >= 1 then
-        return tonumber(fl.Value)
+    local fn = opts and opts:FindFirstChild("FloorName")
+    if not floorNum and fl and tonumber(fl.Value) and tonumber(fl.Value) >= 1 then
+        floorNum = math.floor(tonumber(fl.Value))
     end
-    local ps = LocalPlayer:FindFirstChild("PlayerStats")
-    local lf = ps and ps:FindFirstChild("LastFloor")
-    if lf and tonumber(lf.Value) and tonumber(lf.Value) >= 1 then
-        return tonumber(lf.Value)
+    if fn and fn:IsA("StringValue") and fn.Value ~= "" then
+        floorName = fn.Value
     end
-    return 1
+
+    if not floorNum then
+        local ps = LocalPlayer:FindFirstChild("PlayerStats")
+        local lf = ps and ps:FindFirstChild("LastFloor")
+        if lf and tonumber(lf.Value) and tonumber(lf.Value) >= 1 then
+            floorNum = math.floor(tonumber(lf.Value))
+        end
+    end
+
+    floorNum = floorNum or 1
+    local cat = FLOOR_CATALOG[floorNum]
+    if not floorName then
+        floorName = (cat and cat.name) or ("Tang " .. tostring(floorNum))
+    end
+    State.detectedFloor = floorNum
+    State.detectedFloorName = floorName
+    return floorNum, floorName, cat
+end
+
+local function getCurrentFloorNum()
+    local n = getCurrentFloorInfo()
+    return n
 end
 
 local function extractInteractionPos(inst)
@@ -1628,7 +1683,7 @@ local function extractInteractionPos(inst)
     if inst:IsA("BasePart") then
         return inst.Position, true
     end
-    for _, key in ipairs({ "ProxBase", "HumanoidRootPart", "Head", "UpperTorso", "Torso", "T1", "ProxBase2" }) do
+    for _, key in ipairs({ "ProxBase", "HumanoidRootPart", "Head", "UpperTorso", "Torso", "T2", "T1", "ProxBase2" }) do
         local p = inst:FindFirstChild(key)
         if p and p:IsA("BasePart") then
             return p.Position, true
@@ -1646,6 +1701,566 @@ local function extractInteractionPos(inst)
     end
     return nil, false
 end
+
+local function clearBossSkillWatchers()
+    for _, c in ipairs(State.bossWatchConns) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(State.bossWatchConns)
+    table.clear(State.bossAttackAnimIds)
+    table.clear(State.bossActiveTracks)
+    table.clear(State.bossActiveFx)
+    State.bossWatchedModel = nil
+    State.bossSkillActive = false
+    State.bossSkillReason = ""
+    State.bossSkillHoldUntil = 0
+end
+
+local function isBossAttackTrack(track)
+    if not track or track.Looped then return false end
+    local anim = track.Animation
+    local rawId = anim and tostring(anim.AnimationId or "") or ""
+    local lowerId = string.lower(rawId)
+    local numId = string.match(rawId, "(%d+)$")
+    if (lowerId ~= "" and State.bossAttackAnimIds[lowerId]) or (numId and State.bossAttackAnimIds[numId]) then
+        return true
+    end
+    local nm = string.lower(tostring(track.Name or "") .. " " .. tostring(anim and anim.Name or ""))
+    for _, ign in ipairs({ "idle", "walk", "run", "jump", "fall", "swim", "climb", "sit", "flinch", "hurt", "hitreact", "death", "die" }) do
+        if string.find(nm, ign, 1, true) then
+            return false
+        end
+    end
+    local prio = track.Priority
+    if prio == Enum.AnimationPriority.Action
+        or prio == Enum.AnimationPriority.Action2
+        or prio == Enum.AnimationPriority.Action3
+        or prio == Enum.AnimationPriority.Action4 then
+        return true
+    end
+    for _, kw in ipairs({ "skill", "attack", "slam", "stomp", "roar", "charge", "spin", "smash", "cast", "heavy", "special", "boss", "cleave", "slash", "lunge", "breath" }) do
+        if string.find(nm, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function trackPotentialBossFx(inst, ttl)
+    if not inst or not inst.Parent then return end
+    if inst.Name == "MonicaMobEsp" or inst.Name == "MonicaMobHL" or inst.Name == "SAOOpening" or inst.Name == "SAOSkillGlow" or inst.Name == "ParryGlint" then
+        return
+    end
+    if Players:GetPlayerFromCharacter(inst) then return end
+    local mobsFolder = workspace:FindFirstChild("Mobs")
+    if mobsFolder and inst:IsDescendantOf(mobsFolder) and inst.Parent == mobsFolder then
+        return
+    end
+    State.bossActiveFx[inst] = { addedAt = os.clock(), ttl = ttl or 3.0 }
+end
+
+local function bindBossSkillWatchers(bossModel)
+    if State.bossWatchedModel == bossModel and bossModel and bossModel.Parent then
+        return
+    end
+    clearBossSkillWatchers()
+    if not bossModel or not bossModel.Parent then return end
+    State.bossWatchedModel = bossModel
+
+    local atkFolder = bossModel:FindFirstChild("AttackAnimations")
+    if atkFolder then
+        for _, d in ipairs(atkFolder:GetDescendants()) do
+            if d:IsA("Animation") and d.AnimationId ~= "" then
+                State.bossAttackAnimIds[string.lower(d.AnimationId)] = true
+                local num = string.match(d.AnimationId, "(%d+)$")
+                if num then State.bossAttackAnimIds[num] = true end
+            end
+        end
+    end
+
+    local hum = bossModel:FindFirstChildOfClass("Humanoid")
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if anim then
+        local cPlay = anim.AnimationPlayed:Connect(function(track)
+            if not State.unloaded and isBossAttackTrack(track) then
+                State.bossActiveTracks[track] = os.clock()
+            end
+        end)
+        table.insert(State.bossWatchConns, cPlay)
+        for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+            if isBossAttackTrack(tr) then
+                State.bossActiveTracks[tr] = os.clock()
+            end
+        end
+    end
+
+    -- Watch dynamic VFX / Neon telegraph parts added onto boss during fight
+    local cBossFx = bossModel.DescendantAdded:Connect(function(desc)
+        if State.unloaded then return end
+        if desc:IsA("ParticleEmitter") or desc:IsA("Beam") or desc:IsA("Highlight")
+            or (desc:IsA("BasePart") and (desc.Material == Enum.Material.Neon or string.find(string.lower(desc.Name), "telegraph", 1, true) or string.find(string.lower(desc.Name), "aoe", 1, true) or string.find(string.lower(desc.Name), "warn", 1, true))) then
+            trackPotentialBossFx(desc, 3.0)
+        end
+    end)
+    table.insert(State.bossWatchConns, cBossFx)
+
+    -- Watch World.Live / Effects folders for AoE indicators spawned near boss
+    local worldFolder = workspace:FindFirstChild("World")
+    local liveFolder = worldFolder and worldFolder:FindFirstChild("Live")
+    if liveFolder then
+        table.insert(State.bossWatchConns, liveFolder.ChildAdded:Connect(function(ch)
+            if not State.unloaded then trackPotentialBossFx(ch, 3.2) end
+        end))
+    end
+    local fxFolder = workspace:FindFirstChild("Effects")
+    if fxFolder then
+        table.insert(State.bossWatchConns, fxFolder.ChildAdded:Connect(function(ch)
+            if not State.unloaded then trackPotentialBossFx(ch, 3.2) end
+        end))
+    end
+end
+
+local function installGlobalBossFxListeners()
+    if #State.globalFxConns > 0 then return end
+    local combatFx = ReplicatedStorage:FindFirstChild("CombatFx")
+    if combatFx and combatFx:IsA("RemoteEvent") then
+        local c1 = combatFx.OnClientEvent:Connect(function(option, a2, _, a4)
+            if State.unloaded then return end
+            if typeof(a2) == "Instance" and a2:IsA("Model") then
+                local isWatchedBoss = (a2 == State.bossWatchedModel) or resolveMobMeta(a2, false).isBoss
+                if isWatchedBoss then
+                    if option == "glint" or option == "strain" then
+                        local dur = math.clamp((tonumber(a4) or 0.45) + 0.65, 1.0, 2.2)
+                        State.bossSignalUntil = math.max(State.bossSignalUntil, os.clock() + dur)
+                    elseif option == "stun" or option == "offbalance" then
+                        State.bossSignalUntil = 0
+                    end
+                end
+            end
+        end)
+        table.insert(State.globalFxConns, c1)
+        table.insert(State.connections, c1)
+    end
+
+    local clientFx = ReplicatedStorage:FindFirstChild("ClientEffects")
+    if clientFx and clientFx:IsA("RemoteEvent") then
+        local c2 = clientFx.OnClientEvent:Connect(function(target, option)
+            if State.unloaded then return end
+            if option == "VFX" and typeof(target) == "Instance" and State.bossWatchedModel then
+                if target == State.bossWatchedModel or target:IsDescendantOf(State.bossWatchedModel) then
+                    State.bossSignalUntil = math.max(State.bossSignalUntil, os.clock() + 1.8)
+                end
+            end
+        end)
+        table.insert(State.globalFxConns, c2)
+        table.insert(State.connections, c2)
+    end
+end
+
+local function checkBossSkillActive(bossModel, bossRoot)
+    if not Config.bossSkillDodge or not bossModel or not bossRoot or not bossModel.Parent then
+        State.bossSkillActive = false
+        State.bossSkillReason = ""
+        return false, ""
+    end
+
+    bindBossSkillWatchers(bossModel)
+    local now = os.clock()
+    local activeReason = nil
+
+    -- 1. Animator non-looped attack/skill tracks (primary start + exact end signal)
+    local hum = bossModel:FindFirstChildOfClass("Humanoid")
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if anim then
+        for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+            if isBossAttackTrack(tr) and not State.bossActiveTracks[tr] then
+                State.bossActiveTracks[tr] = now
+            end
+        end
+    end
+    for tr, startedAt in pairs(State.bossActiveTracks) do
+        if not tr or not tr.IsPlaying or (now - startedAt) > 6.5 then
+            State.bossActiveTracks[tr] = nil
+        else
+            activeReason = "Anim"
+        end
+    end
+
+    -- 2. CombatFx ("glint" / "strain") & ClientEffects VFX timer
+    if not activeReason and now < State.bossSignalUntil then
+        activeReason = "CombatFx"
+    end
+
+    -- 3. Boss Attributes / Children flags for skill casting
+    if not activeReason then
+        for ak, av in pairs(bossModel:GetAttributes()) do
+            if av == true then
+                local kl = string.lower(tostring(ak))
+                if string.find(kl, "skill", 1, true) or string.find(kl, "cast", 1, true) or string.find(kl, "danger", 1, true) or string.find(kl, "charge", 1, true) or string.find(kl, "telegraph", 1, true) then
+                    activeReason = "Attr:" .. tostring(ak)
+                    break
+                end
+            end
+        end
+    end
+
+    -- 4. CollectionService "SBODanger" near Boss & PlayerGui.SBODangerCue
+    if not activeReason then
+        local okTag, dangerObjs = pcall(function() return CollectionService:GetTagged("SBODanger") end)
+        if okTag and type(dangerObjs) == "table" then
+            for _, obj in ipairs(dangerObjs) do
+                if obj and obj.Parent then
+                    if obj:IsDescendantOf(bossModel) then
+                        activeReason = "SBODanger"
+                        break
+                    elseif obj:IsA("BasePart") and (obj.Position - bossRoot.Position).Magnitude <= 85 then
+                        activeReason = "SBODanger"
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if not activeReason then
+        local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local dcue = pgui and pgui:FindFirstChild("SBODangerCue")
+        if dcue and dcue:IsA("ScreenGui") and dcue.Enabled then
+            for _, ch in ipairs(dcue:GetChildren()) do
+                if ch:IsA("GuiObject") and ch.Visible then
+                    if (ch:IsA("Frame") and ch.BackgroundTransparency < 0.94) or (ch:IsA("TextLabel") and ch.TextTransparency < 0.94) then
+                        activeReason = "DangerCue"
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 5. Active dynamic Boss VFX instances (expire on Destroy or TTL)
+    for inst, rec in pairs(State.bossActiveFx) do
+        local stillAlive = inst and inst.Parent and (now - rec.addedAt <= rec.ttl)
+        if stillAlive and inst:IsA("ParticleEmitter") and not inst.Enabled then
+            stillAlive = false
+        end
+        if stillAlive and inst:IsA("BasePart") and (inst.Position - bossRoot.Position).Magnitude > 95 then
+            stillAlive = false
+        end
+        if not stillAlive then
+            State.bossActiveFx[inst] = nil
+        elseif not activeReason then
+            activeReason = "VFX"
+        end
+    end
+
+    if activeReason then
+        State.bossSkillActive = true
+        State.bossSkillReason = activeReason
+        State.bossSkillHoldUntil = now + 0.22
+        return true, activeReason
+    elseif now < State.bossSkillHoldUntil then
+        State.bossSkillActive = true
+        return true, State.bossSkillReason
+    end
+
+    State.bossSkillActive = false
+    State.bossSkillReason = ""
+    return false, ""
+end
+
+local function scanFloorBossDoors()
+    local doors = {}
+    local interactions = workspace:FindFirstChild("Interactions")
+    if interactions then
+        for _, obj in ipairs(interactions:GetChildren()) do
+            if obj.Name == "Door" then
+                local placeVal = obj:FindFirstChild("Place")
+                if placeVal and placeVal:IsA("StringValue") and placeVal.Value == "Boss" then
+                    local dispAttr = placeVal:GetAttribute("DisplayName")
+                    local isMini = type(dispAttr) == "string" and string.find(string.lower(dispAttr), "mini", 1, true) ~= nil
+                    local proxPos = obj:FindFirstChild("ProxBase") and obj.ProxBase:IsA("BasePart") and obj.ProxBase.Position or nil
+                    local t2Pos = obj:FindFirstChild("T2") and obj.T2:IsA("BasePart") and obj.T2.Position or nil
+                    local p = proxPos or t2Pos or extractInteractionPos(obj)
+                    if p then
+                        table.insert(doors, {
+                            name = isMini and "Cua Miniboss" or "Cua Boss",
+                            isMini = isMini,
+                            door = obj,
+                            pos = p,
+                            t2Pos = t2Pos,
+                            proxPos = proxPos,
+                        })
+                    end
+                end
+            end
+        end
+    end
+    local floor = getCurrentFloorNum()
+    if floor == 1 and KNOWN_BOSSES[1] and KNOWN_BOSSES[1].padPos then
+        table.insert(doors, 1, {
+            name = "Bai Boss F1 (Bull)",
+            isMini = false,
+            door = nil,
+            pos = KNOWN_BOSSES[1].padPos,
+            t2Pos = KNOWN_BOSSES[1].padPos,
+            proxPos = KNOWN_BOSSES[1].padPos,
+        })
+    elseif floor >= 2 then
+        local map = workspace:FindFirstChild("Map")
+        local bf = map and map:FindFirstChild("BossFloor")
+        local bfPos = bf and extractInteractionPos(bf)
+        if bfPos then
+            table.insert(doors, 1, {
+                name = "Phong Boss F" .. tostring(floor) .. " (BossFloor)",
+                isMini = false,
+                door = bf,
+                pos = bfPos,
+                t2Pos = bfPos,
+                proxPos = bfPos,
+            })
+        end
+    end
+    State.bossTargets = doors
+    if #doors == 0 then
+        State.bossIdx = 1
+    elseif State.bossIdx > #doors then
+        State.bossIdx = 1
+    end
+    return doors
+end
+
+local function getFloorBossGoal(playerPos)
+    local bosses = scanLiveBosses()
+    if #bosses > 0 then
+        table.sort(bosses, function(a, b)
+            if a.meta.isMiniBoss ~= b.meta.isMiniBoss then
+                return not a.meta.isMiniBoss
+            end
+            return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
+        end)
+        return bosses[1].root.Position, bosses[1].meta.name
+    end
+
+    local floor = getCurrentFloorNum()
+    if floor == 1 and KNOWN_BOSSES[1] and KNOWN_BOSSES[1].padPos then
+        return KNOWN_BOSSES[1].padPos, KNOWN_BOSSES[1].name
+    end
+
+    local now = os.clock()
+    if State.cachedMapBossPos and State.cachedMapBossFloor == floor and (now - State.cachedMapBossTs) < 10 then
+        return State.cachedMapBossPos, State.cachedMapBossName or ("Boss F" .. tostring(floor))
+    end
+
+    local foundPos, foundName = nil, "Boss F" .. tostring(floor)
+
+    -- 1. NPCSpawns boss markers
+    local npcSpawns = workspace:FindFirstChild("NPCSpawns")
+    if npcSpawns then
+        for _, d in ipairs(npcSpawns:GetDescendants()) do
+            if d:IsA("BasePart") or d:IsA("Model") then
+                local nl = string.lower(d.Name)
+                if string.find(nl, "boss", 1, true) then
+                    local p = extractInteractionPos(d)
+                    if p then
+                        foundPos = p
+                        foundName = d.Name
+                        if not string.find(nl, "mini", 1, true) then break end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. FloorAtlas boss coordinates if exposed by game
+    if not foundPos then
+        pcall(function()
+            local mods = ReplicatedStorage:FindFirstChild("Modules")
+            local shared = mods and mods:FindFirstChild("Shared")
+            local atlasMod = shared and shared:FindFirstChild("FloorAtlas")
+            if atlasMod then
+                local okReq, atlas = pcall(require, atlasMod)
+                if okReq and type(atlas) == "table" then
+                    local fEntry = atlas[floor] or atlas[tostring(floor)]
+                    local bossData = (fEntry and (fEntry.boss or fEntry.bosses)) or (fEntry and fEntry.map and (fEntry.map.boss or fEntry.map.bosses))
+                    local rec = (type(bossData) == "table" and bossData[1]) or bossData
+                    if type(rec) == "table" then
+                        local at = rec.at or rec.pos or rec
+                        if type(at) == "table" and tonumber(at[1]) and tonumber(at[2]) then
+                            local estY = tonumber(at[3]) and tonumber(at[2]) or playerPos.Y
+                            local estZ = tonumber(at[3]) or tonumber(at[2])
+                            foundPos = Vector3.new(tonumber(at[1]), estY, estZ)
+                            foundName = tostring(rec.name or foundName)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    -- 3. Floor 2+ Workspace.Map.BossFloor / BossPlatform / Door(Boss)
+    local map = workspace:FindFirstChild("Map")
+    if not foundPos and map then
+        for _, key in ipairs({ "BossFloor", "BossPlatform" }) do
+            local obj = map:FindFirstChild(key)
+            if obj then
+                local p = extractInteractionPos(obj)
+                if p then
+                    foundPos = p
+                    foundName = key
+                    break
+                end
+            end
+        end
+    end
+
+    if not foundPos then
+        local doors = scanFloorBossDoors()
+        for _, d in ipairs(doors) do
+            if not d.isMini then
+                foundPos = d.t2Pos or d.pos
+                foundName = d.name
+                break
+            end
+        end
+        if not foundPos and doors[1] then
+            foundPos = doors[1].pos
+            foundName = doors[1].name
+        end
+    end
+
+    if not foundPos and map then
+        for _, d in ipairs(map:GetDescendants()) do
+            if (d:IsA("BasePart") or d:IsA("Model")) and string.find(string.lower(d.Name), "boss", 1, true) then
+                local p = extractInteractionPos(d)
+                if p then
+                    foundPos = p
+                    foundName = d.Name
+                    break
+                end
+            end
+        end
+    end
+
+    -- Fallback: furthest active Waypoint on current floor
+    if not foundPos then
+        local bestDist = -1
+        for _, wpIdx in ipairs(getAvailableWaypointIndices()) do
+            local wp = getWaypointPart(wpIdx)
+            if wp then
+                local d = (wp.Position - playerPos).Magnitude
+                if d > bestDist then
+                    bestDist = d
+                    foundPos = wp.Position
+                    foundName = "W" .. tostring(wpIdx)
+                end
+            end
+        end
+    end
+
+    State.cachedMapBossFloor = floor
+    State.cachedMapBossTs = now
+    State.cachedMapBossPos = foundPos
+    State.cachedMapBossName = foundName
+    return foundPos, foundName
+end
+
+local function findBestMob(playerPos, maxDistOverride)
+    local mobsFolder = workspace:FindFirstChild("Mobs")
+    if not mobsFolder then return nil, false end
+
+    local lv = getPlayerLevelExp()
+    local floor = getCurrentFloorNum()
+    local allowBossSeek = Config.autoBoss and (lv >= Config.bossMinLevel)
+    local searchCap = maxDistOverride or Config.farmRange
+
+    -- 1. Priority: Live Boss ONLY when Auto Boss is enabled and Level >= bossMinLevel
+    if allowBossSeek then
+        local bosses = scanLiveBosses()
+        if #bosses > 0 then
+            table.sort(bosses, function(a, b)
+                if a.meta.isMiniBoss ~= b.meta.isMiniBoss then
+                    return not a.meta.isMiniBoss
+                end
+                return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
+            end)
+            State.currentTarget = bosses[1].model
+            State.targetIsBoss = true
+            return bosses[1].model, true
+        end
+    end
+
+    -- Collect reference position of Boss on Floor 2+ so normal mobs are picked FARTHEST from Boss
+    local bossRefPos = nil
+    if floor >= 2 then
+        bossRefPos = getFloorBossGoal(playerPos)
+    end
+
+    -- 2. Keep locked normal target if still alive, non-Boss (unless allowBossSeek), and in range
+    if State.currentTarget and isMobAliveModel(State.currentTarget) then
+        local meta = resolveMobMeta(State.currentTarget, false)
+        if not meta.isBoss or allowBossSeek then
+            local tRoot = getMobRootAndHum(State.currentTarget)
+            if tRoot and (tRoot.Position - playerPos).Magnitude <= searchCap * 1.25 then
+                -- Safety on Floor 2: unlock if a live Boss came right next to current normal mob
+                local tooCloseToLiveBoss = false
+                if floor >= 2 and not meta.isBoss then
+                    for _, b in ipairs(scanLiveBosses()) do
+                        if (b.root.Position - tRoot.Position).Magnitude < 28 then
+                            tooCloseToLiveBoss = true
+                            break
+                        end
+                    end
+                end
+                if not tooCloseToLiveBoss then
+                    State.targetIsBoss = meta.isBoss
+                    return State.currentTarget, meta.isBoss
+                end
+            end
+        end
+    end
+    State.currentTarget = nil
+
+    local filter = string.lower((Config.targetFilter or ""):match("^%s*(.-)%s*$") or "")
+    local bestMob, bestDist, bestBoss = nil, searchCap, false
+    local bestBossDist = -1
+
+    for _, mob in ipairs(mobsFolder:GetChildren()) do
+        if isMobAliveModel(mob) then
+            local meta = resolveMobMeta(mob, false)
+            -- Strictly ignore Bosses when Auto Boss is OFF or under bossMinLevel
+            if allowBossSeek or not meta.isBoss then
+                local clean = string.lower(meta.name)
+                if filter == "" or string.find(clean, filter, 1, true) then
+                    local mRoot = getMobRootAndHum(mob)
+                    if mRoot then
+                        local dPlayer = (mRoot.Position - playerPos).Magnitude
+                        if dPlayer < searchCap then
+                            if floor >= 2 and bossRefPos then
+                                local dBoss = (mRoot.Position - bossRefPos).Magnitude
+                                if dBoss > bestBossDist + 0.5 or (math.abs(dBoss - bestBossDist) <= 0.5 and dPlayer < bestDist) then
+                                    bestBossDist = dBoss
+                                    bestDist = dPlayer
+                                    bestMob = mob
+                                    bestBoss = meta.isBoss
+                                end
+                            elseif dPlayer < bestDist then
+                                bestDist = dPlayer
+                                bestMob = mob
+                                bestBoss = meta.isBoss
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    State.currentTarget = bestMob
+    State.targetIsBoss = bestBoss
+    return bestMob, bestBoss
+end
+
+-- =========================================================================
+-- 5B. SHOP & MERCHANT NPC SCANNER + RESOLVER
+-- =========================================================================
 
 local function isShopKeyword(str)
     if type(str) ~= "string" or str == "" then return false end
@@ -1759,9 +2374,9 @@ local function scanShopNPCs()
 
         local mCounter = 0
         for _, obj in ipairs(interactions:GetChildren()) do
-            if obj.Name == "Door" then
-                local placeVal = obj:FindFirstChild("Place")
-                if placeVal and placeVal:IsA("StringValue") and isShopKeyword(placeVal.Value) then
+            if obj.Name == "Door" or obj.Name == "TeleportDoor" then
+                local valObj = obj:FindFirstChild("Place") or obj:FindFirstChild("Interior")
+                if valObj and valObj:IsA("StringValue") and isShopKeyword(valObj.Value) then
                     local dPos, exactY = extractInteractionPos(obj)
                     if dPos then
                         local dup = hasDuplicateNearXZ(dPos, 24)
@@ -1771,7 +2386,7 @@ local function scanShopNPCs()
                             dup.hasExactY = exactY
                         else
                             table.insert(list, {
-                                name = placeVal.Value .. " (Cua)",
+                                name = valObj.Value .. " (Cua)",
                                 kind = "ShopDoor",
                                 pos = dPos + Vector3.new(0, 3, 0),
                                 instance = obj,
@@ -1780,17 +2395,29 @@ local function scanShopNPCs()
                         end
                     end
                 end
+            elseif obj.Name == "Smithing" then
+                local sPos, exactY = extractInteractionPos(obj)
+                if sPos and not hasDuplicateNearXZ(sPos, 20) then
+                    table.insert(list, {
+                        name = "Blacksmithing (Tho Ren)",
+                        kind = "Smithing",
+                        pos = sPos + Vector3.new(0, 3, 0),
+                        instance = obj,
+                        hasExactY = exactY,
+                    })
+                end
             elseif obj.Name == "Merchant" then
                 mCounter = mCounter + 1
                 local mPos, exactY = extractInteractionPos(obj)
                 if mPos then
                     local label = describeMerchantLabel(obj, mCounter)
-                    local dup = hasDuplicateNearXZ(mPos, 16)
+                    local isGuild = obj:FindFirstChild("GuildNPC") ~= nil
+                    local dup = hasDuplicateNearXZ(mPos, isGuild and 28 or 16)
                     if dup and dup.kind == "MapShop" then
                         dup.instance = obj
                         dup.pos = mPos + Vector3.new(0, 3, 0)
                         dup.hasExactY = exactY
-                    else
+                    elseif not dup then
                         table.insert(list, {
                             name = label,
                             kind = "Merchant",
@@ -2008,26 +2635,30 @@ local function stepMobVacuum(myRoot)
         end
     else
         local keepAnchor = false
+        local prefRoot = nil
+        local searchCap = (Config.farmRouteMode == "BossLine")
+            and math.max(Config.encounterRadius, Config.gomRadius)
+            or Config.farmRange
+        if State.currentTarget and isMobAliveModel(State.currentTarget) then
+            local tMeta = resolveMobMeta(State.currentTarget, false)
+            if not tMeta.isBoss then
+                local tr = getMobRootAndHum(State.currentTarget)
+                if tr and (tr.Position - myRoot.Position).Magnitude <= searchCap * 1.25 then
+                    prefRoot = tr
+                end
+            end
+        end
         if anchor and (anchor - myRoot.Position).Magnitude <= Config.farmRange * 1.1 then
             local nearOld = collectGatherMobs(anchor, Config.gomRadius, 1)
             if #nearOld > 0 then
-                keepAnchor = true
+                if getCurrentFloorNum() >= 2 and prefRoot and (prefRoot.Position - anchor).Magnitude > 12 then
+                    keepAnchor = false
+                else
+                    keepAnchor = true
+                end
             end
         end
         if not keepAnchor then
-            local searchCap = (Config.farmRouteMode == "BossLine")
-                and math.max(Config.encounterRadius, Config.gomRadius)
-                or Config.farmRange
-            local prefRoot = nil
-            if State.currentTarget and isMobAliveModel(State.currentTarget) then
-                local tMeta = resolveMobMeta(State.currentTarget, false)
-                if not tMeta.isBoss then
-                    local tr = getMobRootAndHum(State.currentTarget)
-                    if tr and (tr.Position - myRoot.Position).Magnitude <= searchCap * 1.25 then
-                        prefRoot = tr
-                    end
-                end
-            end
             if prefRoot then
                 anchor = prefRoot.Position
                 State.gatherAnchor = anchor
@@ -2102,60 +2733,7 @@ local function stepMobVacuum(myRoot)
 end
 
 local function getBossRouteGoal(playerPos)
-    local bosses = scanLiveBosses()
-    if #bosses > 0 then
-        table.sort(bosses, function(a, b)
-            return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
-        end)
-        return bosses[1].root.Position, bosses[1].meta.name
-    end
-
-    local floor = getCurrentFloorNum()
-    if floor == 1 and KNOWN_BOSSES[1] and KNOWN_BOSSES[1].padPos then
-        return KNOWN_BOSSES[1].padPos, KNOWN_BOSSES[1].name
-    end
-
-    local now = os.clock()
-    if State.cachedMapBossPos and State.cachedMapBossFloor == floor and (now - State.cachedMapBossTs) < 10 then
-        return State.cachedMapBossPos, "Boss F" .. tostring(floor)
-    end
-
-    local foundPos = nil
-    for _, containerName in ipairs({ "NPCSpawns", "Map" }) do
-        local folder = workspace:FindFirstChild(containerName)
-        if folder then
-            for _, d in ipairs(folder:GetDescendants()) do
-                if (d:IsA("BasePart") or d:IsA("Model")) and string.find(string.lower(d.Name), "boss", 1, true) then
-                    local p = extractInteractionPos(d)
-                    if p then
-                        foundPos = p
-                        break
-                    end
-                end
-            end
-        end
-        if foundPos then break end
-    end
-
-    -- Fallback on higher floors: furthest Waypoint away from town
-    if not foundPos then
-        local bestDist = -1
-        for i = 10, 1, -1 do
-            local wp = getWaypointPart(i)
-            if wp then
-                local d = (wp.Position - playerPos).Magnitude
-                if d > bestDist then
-                    bestDist = d
-                    foundPos = wp.Position
-                end
-            end
-        end
-    end
-
-    State.cachedMapBossFloor = floor
-    State.cachedMapBossTs = now
-    State.cachedMapBossPos = foundPos
-    return foundPos, "Boss F" .. tostring(floor)
+    return getFloorBossGoal(playerPos)
 end
 
 local function stepSafeFarm(dt)
@@ -2163,24 +2741,59 @@ local function stepSafeFarm(dt)
     if not char or not root or not hum or hum.Health <= 0 then
         State.activeSupineCF = nil
         State.currentTarget = nil
+        clearBossSkillWatchers()
         return
     end
     pulseAntiAfk()
 
-    -- Manual "Fly to Fierce Bull Boss Pad" runner
+    local curFloor = getCurrentFloorNum()
+
+    -- Manual "Fly to Current Floor Boss" runner
     if State.goBossPadActive then
         State.activeSupineCF = nil
         hum.AutoRotate = true
-        local targetPos = KNOWN_BOSSES[1].padPos
+        local targetPos, bossLabel = getBossRouteGoal(root.Position)
+        if not targetPos then
+            State.goBossPadActive = false
+            State.statusMsg = "Chua tim thay Boss F" .. tostring(curFloor)
+            notify("Boss F" .. tostring(curFloor), "Chua tim thay toa do Boss tren tang nay!", 2.5)
+            return
+        end
         local d = (targetPos - root.Position).Magnitude
         if d <= 14 then
             State.goBossPadActive = false
             surfaceAboveGround(char, root)
-            State.statusMsg = "Arrived Boss Pad (1519, -2421)!"
-            notify("Boss Pad", "Da den khu vuc Fierce Bulbous Bull!", 2.5)
+            State.statusMsg = "Arrived " .. tostring(bossLabel) .. "!"
+            notify("Boss F" .. tostring(curFloor), "Da den khu vuc " .. tostring(bossLabel) .. "!", 2.5)
         else
             moveTowardsPoint(root, hum, targetPos, nil, dt, true)
-            State.statusMsg = string.format("Flying -> Boss F1 (%.0fm)", d)
+            State.statusMsg = string.format("Flying -> %s (%.0fm)", tostring(bossLabel), d)
+        end
+        return
+    end
+
+    -- Manual "Fly to Boss / Miniboss Door" runner
+    if State.goBossDoorActive then
+        State.activeSupineCF = nil
+        hum.AutoRotate = true
+        if #State.bossTargets == 0 then scanFloorBossDoors() end
+        local bEntry = State.bossTargets[State.bossIdx]
+        if not bEntry then
+            State.goBossDoorActive = false
+            State.statusMsg = "Khong co cua Boss F" .. tostring(curFloor)
+            return
+        end
+        local dest = bEntry.proxPos or bEntry.pos
+        local d = (dest - root.Position).Magnitude
+        if d <= 10 then
+            State.goBossDoorActive = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            hum:MoveTo(root.Position)
+            State.statusMsg = "Arrived: " .. bEntry.name
+            notify("Boss Tele", "Da toi " .. bEntry.name .. "!", 2.4)
+        else
+            moveTowardsPoint(root, hum, dest, nil, dt, true, math.max(Config.flySpeed, 95))
+            State.statusMsg = string.format("Tele -> %s (%.0fm)", bEntry.name, d)
         end
         return
     end
@@ -2189,7 +2802,8 @@ local function stepSafeFarm(dt)
     if State.goFieldActive then
         State.activeSupineCF = nil
         hum.AutoRotate = true
-        local wpPart = getWaypointPart(Config.waypointIdx)
+        local wpIdx = getValidWaypointIdx(false)
+        local wpPart = getWaypointPart(wpIdx)
         if wpPart then
             local targetPos = wpPart.Position + Vector3.new(0, 4, 0)
             local d = (targetPos - root.Position).Magnitude
@@ -2197,14 +2811,14 @@ local function stepSafeFarm(dt)
                 State.goFieldActive = false
                 root.AssemblyLinearVelocity = Vector3.zero
                 hum:MoveTo(root.Position)
-                State.statusMsg = "Arrived W" .. tostring(Config.waypointIdx) .. "!"
+                State.statusMsg = "Arrived W" .. tostring(wpIdx) .. "!"
             else
                 moveTowardsPoint(root, hum, targetPos, nil, dt, Config.moveMode == "FlyNoclip")
-                State.statusMsg = string.format("Moving -> W%d (%.0fm)", Config.waypointIdx, d)
+                State.statusMsg = string.format("Moving -> W%d (%.0fm)", wpIdx, d)
             end
         else
             State.goFieldActive = false
-            State.statusMsg = "W" .. tostring(Config.waypointIdx) .. " not loaded"
+            State.statusMsg = "W" .. tostring(wpIdx) .. " not loaded"
         end
         return
     end
@@ -2263,26 +2877,37 @@ local function stepSafeFarm(dt)
     end
 
     local lv = getPlayerLevelExp()
+    local floor = curFloor
     local encounterCap = (Config.farmRouteMode == "BossLine")
         and (Config.gomQuai and math.max(Config.encounterRadius, Config.gomRadius) or Config.encounterRadius)
         or Config.farmRange
     local mob, isBoss = findBestMob(root.Position, encounterCap)
 
-    -- In Circle mode only: periodically roam F1 Boss pad if Auto Boss + enough level
+    -- If on Floor 2+ near Boss area and nothing in 150m, widen scan slightly so outer mobs near Boss are caught first
+    if not mob and floor >= 2 and Config.farmRouteMode == "BossLine" then
+        local bossGoal = getBossRouteGoal(root.Position)
+        if bossGoal and (root.Position - bossGoal).Magnitude <= 140 then
+            mob, isBoss = findBestMob(root.Position, 260)
+        end
+    end
+
+    -- In Circle mode only: periodically roam current floor Boss area if Auto Boss + enough level
     if Config.farmRouteMode ~= "BossLine" and Config.autoBoss and lv >= Config.bossMinLevel and not isBoss and Config.autoRoamBossPad then
         local now = os.clock()
-        if (now - State.lastBossPadTry > 45) and (root.Position - KNOWN_BOSSES[1].padPos).Magnitude > 90 then
+        local bossPadGoal = getBossRouteGoal(root.Position)
+        if bossPadGoal and (now - State.lastBossPadTry > 45) and (root.Position - bossPadGoal).Magnitude > 90 then
             State.lastBossPadTry = now
             State.activeSupineCF = nil
             hum.AutoRotate = true
             State.goBossPadActive = true
-            notify("Auto Boss", "Lv." .. lv .. " du dieu kien! Dang bay check Boss F1...", 2.4)
+            notify("Auto Boss", "Lv." .. lv .. " du dieu kien! Dang bay check Boss F" .. tostring(floor) .. "...", 2.4)
             return
         end
     end
 
     if not mob then
         State.activeSupineCF = nil
+        clearBossSkillWatchers()
         if State.wasSubmerged then
             surfaceAboveGround(char, root)
         end
@@ -2294,7 +2919,8 @@ local function stepSafeFarm(dt)
                 end
                 local startAnchor = State.bossRouteStartPos
                 if (startAnchor - bossPos).Magnitude < 160 then
-                    local wpAlt = getWaypointPart(3) or getWaypointPart(1)
+                    local wpIdx = getValidWaypointIdx(true)
+                    local wpAlt = getWaypointPart(wpIdx) or getWaypointPart(0)
                     if wpAlt and (wpAlt.Position - bossPos).Magnitude >= 160 then
                         startAnchor = wpAlt.Position
                     end
@@ -2327,28 +2953,42 @@ local function stepSafeFarm(dt)
                 else
                     moveTowardsPoint(root, hum, destPos, nil, dt, Config.moveMode == "FlyNoclip")
                     State.statusMsg = string.format(
-                        "%s (%.0fm) | Gap quai se dung danh",
+                        "%s (%.0fm) | %s",
                         State.bossRouteLeg == "ToBoss" and ("Bay -> " .. tostring(bossName)) or "Bay -> Duong Nguoc",
-                        d
+                        d,
+                        floor >= 2 and "F2: Xa Boss" or "Gap quai dung danh"
                     )
                 end
             else
                 State.statusMsg = "Chua thay toa do Boss tren tang nay"
             end
         elseif Config.moveMode == "FlyNoclip" then
-            local wpNum = FIELD_SEARCH_ORDER[State.autoSearchIdx] or 3
+            local availWps = {}
+            if floor == 1 then
+                for _, idx in ipairs(FIELD_SEARCH_ORDER) do
+                    if getWaypointPart(idx) then table.insert(availWps, idx) end
+                end
+            end
+            if #availWps == 0 then
+                for _, idx in ipairs(getAvailableWaypointIndices()) do
+                    if idx >= 1 then table.insert(availWps, idx) end
+                end
+                if #availWps == 0 then availWps = getAvailableWaypointIndices() end
+            end
+            if State.autoSearchIdx > #availWps then State.autoSearchIdx = 1 end
+            local wpNum = availWps[State.autoSearchIdx] or 1
             local wpPart = getWaypointPart(wpNum)
             if wpPart then
                 local searchPos = wpPart.Position + Vector3.new(0, 6, 0)
                 local d = (searchPos - root.Position).Magnitude
                 if d <= 14 then
-                    State.autoSearchIdx = (State.autoSearchIdx % #FIELD_SEARCH_ORDER) + 1
+                    State.autoSearchIdx = (State.autoSearchIdx % #availWps) + 1
                 else
                     moveTowardsPoint(root, hum, searchPos, nil, dt, true)
                 end
-                State.statusMsg = string.format("Scan Field W%d (%.0fm)...", wpNum, d)
+                State.statusMsg = string.format("Scan F%d W%d (%.0fm)...", floor, wpNum, d)
             else
-                State.autoSearchIdx = (State.autoSearchIdx % #FIELD_SEARCH_ORDER) + 1
+                State.autoSearchIdx = (State.autoSearchIdx % math.max(1, #availWps)) + 1
                 State.statusMsg = "0 Mobs nearby; scanning..."
             end
         else
@@ -2366,6 +3006,9 @@ local function stepSafeFarm(dt)
 
     local meta = resolveMobMeta(mob, false)
     ensureWeaponDrawn(char)
+    if not meta.isBoss and State.bossWatchedModel then
+        clearBossSkillWatchers()
+    end
 
     -- Mode 2: Server-Safe Aggro Lure + Underground Cleave (non-Boss only)
     if Config.gomQuai and Config.gomMode == "AggroLure" and not meta.isBoss then
@@ -2469,10 +3112,18 @@ local function stepSafeFarm(dt)
     local myPos = root.Position
     local flatDelta = Vector3.new(mobPos.X - myPos.X, 0, mobPos.Z - myPos.Z)
 
-    local useCFramePos = (Config.moveMode == "FlyNoclip") or (Config.hitPosMode == "Underground")
+    local bossUsingSkill, bossSkillTag = false, ""
+    if meta.isBoss and Config.bossSkillDodge then
+        bossUsingSkill, bossSkillTag = checkBossSkillActive(mob, mRoot)
+    end
+    local extraDepth = (bossUsingSkill and Config.bossSkillExtraDepth) or 0
+    local effUnderDepth = Config.underDepth + extraDepth
+    local sinkUnder = (Config.hitPosMode == "Underground") or (meta.isBoss and bossUsingSkill)
+
+    local useCFramePos = (Config.moveMode == "FlyNoclip") or sinkUnder
     local standPos
     local supineCF = nil
-    if Config.hitPosMode == "Underground" then
+    if sinkUnder then
         local horiz = Vector3.new(mRoot.CFrame.LookVector.X, 0, mRoot.CFrame.LookVector.Z)
         if horiz.Magnitude < 0.05 then
             horiz = flatDelta
@@ -2482,8 +3133,10 @@ local function stepSafeFarm(dt)
         else
             horiz = horiz.Unit
         end
-        -- Lie supine directly underneath mob, slightly offset so CFrame.lookAt pitches ~83 deg UP (chest & sword aim at mob)
-        standPos = Vector3.new(mobPos.X, mobPos.Y - Config.underDepth, mobPos.Z) - horiz * 0.65
+        -- Lie supine directly underneath mob; when Boss uses skill, sink extra +3-4m and restore to Config.underDepth when ended
+        local baseDepth = (Config.hitPosMode == "Underground") and Config.underDepth or 4.5
+        effUnderDepth = baseDepth + extraDepth
+        standPos = Vector3.new(mobPos.X, mobPos.Y - effUnderDepth, mobPos.Z) - horiz * 0.65
         supineCF = CFrame.lookAt(standPos, mobPos, Vector3.new(0, 1, 0))
         State.wasSubmerged = true
     else
@@ -2498,7 +3151,7 @@ local function stepSafeFarm(dt)
 
     local distToStand = (standPos - myPos).Magnitude
     local distToMob = (mobPos - myPos).Magnitude
-    local atkRangeEff = (Config.hitPosMode == "Underground") and math.max(Config.attackRange, Config.underDepth + 4.5) or Config.attackRange
+    local atkRangeEff = sinkUnder and math.max(Config.attackRange, effUnderDepth + 4.5) or Config.attackRange
 
     if distToMob > atkRangeEff or distToStand > 3.2 then
         State.activeSupineCF = nil
@@ -2512,9 +3165,10 @@ local function stepSafeFarm(dt)
                 triggerRealAttack(hum)
             end
         end
-        State.statusMsg = string.format("%s %s (%.0fm)", meta.isBoss and "[BOSS]" or "->", meta.name, distToMob)
+        local bossTag = (meta.isBoss and bossUsingSkill) and string.format("[SKILL! -%.1fm] ", effUnderDepth) or (meta.isBoss and "[BOSS] " or "-> ")
+        State.statusMsg = string.format("%s%s (%.0fm)", bossTag, meta.name, distToMob)
     else
-        if Config.hitPosMode == "Underground" and supineCF then
+        if sinkUnder and supineCF then
             hum.AutoRotate = false
             State.activeSupineCF = supineCF
             root.AssemblyLinearVelocity = Vector3.zero
@@ -2545,7 +3199,11 @@ local function stepSafeFarm(dt)
             State.nextAttackDelay = 0.36 + math.random() * 0.14
             triggerRealAttack(hum)
         end
-        State.statusMsg = string.format("%s %s (%d/%d)", meta.isBoss and "[BOSS]" or "Hit", meta.name, math.floor(mHum.Health), math.floor(mHum.MaxHealth))
+        if meta.isBoss and bossUsingSkill then
+            State.statusMsg = string.format("[BOSS SKILL:%s -%.1fm] %s (%d/%d)", bossSkillTag ~= "" and bossSkillTag or "Dodge", effUnderDepth, meta.name, math.floor(mHum.Health), math.floor(mHum.MaxHealth))
+        else
+            State.statusMsg = string.format("%s %s (%d/%d)", meta.isBoss and "[BOSS]" or "Hit", meta.name, math.floor(mHum.Health), math.floor(mHum.MaxHealth))
+        end
     end
 end
 
@@ -3644,6 +4302,19 @@ addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.
     function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
     function() Config.underDepth = math.min(20.0, Config.underDepth + 0.5) end, 3)
 
+addToggleCard(pFarm, "Ne Skill Boss (Lun Sau)", "Boss dung skill tu lun them 3-4m, het skill tro ve so m dat",
+    function() return Config.bossSkillDodge end,
+    function(v)
+        Config.bossSkillDodge = v
+        if not v then State.bossSkillActive = false end
+        notify("Boss Dodge", v and ("Bat ne skill Boss (+%.1fm)"):format(Config.bossSkillExtraDepth) or "Da tat ne skill Boss", 2.2)
+    end, 4)
+
+addStepperCard(pFarm, "Do Lun Them Skill Boss", "Muc lun sau them khi Boss dung skill (3.0 - 4.0m)",
+    function() return string.format("+%.1fm", Config.bossSkillExtraDepth) end,
+    function() Config.bossSkillExtraDepth = math.max(3.0, Config.bossSkillExtraDepth - 0.5) end,
+    function() Config.bossSkillExtraDepth = math.min(4.0, Config.bossSkillExtraDepth + 0.5) end, 5)
+
 addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm Level (co the tat/doi kieu)",
     function() return Config.gomQuai end,
     function(v)
@@ -3655,7 +4326,7 @@ addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm
             resetLureBatch()
             notify("Gom Quai", "Bat (" .. (Config.gomMode == "Vacuum" and "Hut NetOwner" or "Du Quai Aggro") .. ") ban kinh " .. Config.gomRadius .. "m", 2.8)
         end
-    end, 4)
+    end, 6)
 
 addCycleCard(pFarm, "Kieu Gom Quai", "Hut (Net) / Du Quai (neu Server khoa NetOwner)",
     function() return Config.gomMode == "Vacuum" and "Hut (Net)" or "Du Quai" end,
@@ -3668,15 +4339,15 @@ addCycleCard(pFarm, "Kieu Gom Quai", "Hut (Net) / Du Quai (neu Server khoa NetOw
             Config.gomMode = "Vacuum"
             notify("Kieu Gom", "Hut (Net): keo CFrame quai ve 1 diem (can Server cho NetOwner).", 3)
         end
-    end, 5, Color3.fromRGB(14, 165, 233))
+    end, 7, Color3.fromRGB(14, 165, 233))
 
 addStepperCard(pFarm, "Ban Kinh Gom Quai", "Tam gom quai xung quanh diem neo (30 - 150m)",
     function() return string.format("%dm", Config.gomRadius) end,
     function() Config.gomRadius = math.max(30, Config.gomRadius - 10) end,
-    function() Config.gomRadius = math.min(150, Config.gomRadius + 10) end, 6)
+    function() Config.gomRadius = math.min(150, Config.gomRadius + 10) end, 8)
 
 do
-    local _, _, gomSub = makeCardBase(pFarm, "Trang Thai Gom Quai", "Cho bat Gom Quai...", 44, 7)
+    local _, _, gomSub = makeCardBase(pFarm, "Trang Thai Gom Quai", "Cho bat Gom Quai...", 44, 9)
     State.gatherStatusSub = gomSub
 end
 
@@ -3689,13 +4360,13 @@ addCycleCard(pFarm, "Tuyen Bay Tim Quai", "Bay thang duong den Boss hay xoay von
         local _, r = getCharRootHum()
         State.bossRouteStartPos = r and r.Position or nil
         notify("Tuyen Farm", Config.farmRouteMode == "BossLine" and "Bay thang duong toi Boss, gap quai dung lai danh!" or "Che do xoay vong Waypoint.", 2.6)
-    end, 8, Color3.fromRGB(16, 185, 129))
+    end, 10, Color3.fromRGB(16, 185, 129))
 
 addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thuong",
     function() return Config.moveMode == "FlyNoclip" and "Fly+Noclip" or "Walk Thuong" end,
     function()
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
-    end, 9)
+    end, 11)
 
 do
     local _, skillSub = addToggleCard(pFarm, "Auto Skill (Nut F)", "Tu bam nut F khi sang (an toan, khong khoa cam ung)",
@@ -3705,17 +4376,17 @@ do
             State.skillPressPendingUntil = 0
             State.skillFailCount = 0
             State.skillBackoffUntil = 0
-        end, 10)
+        end, 12)
     State.skillStatusSub = skillSub
 end
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
-    function(v) Config.autoRetreat = v end, 11)
+    function(v) Config.autoRetreat = v end, 13)
 
 -- Filter Box inside Farm
 do
-    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 12)
+    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 14)
     local box = Instance.new("TextBox")
     box.Size = UDim2.fromOffset(96, 26)
     box.Position = UDim2.new(1, -106, 0.5, -13)
@@ -3737,7 +4408,7 @@ do
 end
 
 -- ---- TAB: BOSS ----
-local bossDumpCard, _, bossDumpSub = makeCardBase(pBoss, "Boss Trong Dump (Floor 1)", "Fierce Bulbous Bull (1519,-2421) | Illfang (IsBoss)", 46, 1)
+local bossDumpCard, bossDumpTitle, bossDumpSub = makeCardBase(pBoss, "Boss Tang Hien Tai", "Dang kiem tra tang...", 46, 1)
 
 addToggleCard(pBoss, "Auto Danh Boss (Du Level)", "Tu uu tien Boss neu Level >= muc cai dat",
     function() return Config.autoBoss end,
@@ -3758,22 +4429,59 @@ addStepperCard(pBoss, "Moc Level Di San Boss", "Chi san Boss khi Level dat nguon
     function() Config.bossMinLevel = math.max(1, Config.bossMinLevel - 1) end,
     function() Config.bossMinLevel = math.min(50, Config.bossMinLevel + 1) end, 3)
 
-addToggleCard(pBoss, "Tu Bay Check Pad Boss F1", "Khi du Lv ma chua thay Boss, tu ghe (1519,-2421)",
+addToggleCard(pBoss, "Tu Bay Check Boss Tang", "Khi du Lv ma chua thay Boss, tu bay toi khu Boss tang nay",
     function() return Config.autoRoamBossPad end,
     function(v) Config.autoRoamBossPad = v end, 4)
 
-addActionCard(pBoss, "Bay Toi Bai Boss F1", "Fierce Bulbous Bull (1519, 255, -2421)", "Bay Toi Pad", C.amber, function()
+addActionCard(pBoss, "Bay Toi Boss Tang Nay", "Tu dong bay toi khu Boss cua tang hien tai (F1/F2...)", "Bay Boss", C.amber, function()
     State.goBossPadActive = not State.goBossPadActive
     if State.goBossPadActive then
         Config.fly = false
         flyPad.Visible = false
         State.goFieldActive = false
+        State.goBossDoorActive = false
         State.goShopActive = false
-        notify("Boss F1", "Dang bay toi toa do 1519, -2421...", 2.4)
+        local f = getCurrentFloorNum()
+        notify("Boss F" .. tostring(f), "Dang bay toi khu Boss Tang " .. tostring(f) .. "...", 2.4)
     end
 end, 5)
 
-addActionCard(pBoss, "Quet Boss Dang Spawn", "Kiem tra Workspace.Mobs tim IsBoss", "Quet Ngay", C.accentDark, function()
+addCycleCard(pBoss, "Chon Cua / Phong Boss", "Doi giua BossFloor, Cua Boss & Cua Miniboss (F1/F2)",
+    function()
+        if #State.bossTargets == 0 then scanFloorBossDoors() end
+        local e = State.bossTargets[State.bossIdx]
+        return e and e.name or "Quet..."
+    end,
+    function()
+        if #State.bossTargets == 0 then scanFloorBossDoors() end
+        if #State.bossTargets > 0 then
+            State.bossIdx = (State.bossIdx % #State.bossTargets) + 1
+            local e = State.bossTargets[State.bossIdx]
+            notify("Boss Door", "Da chon: " .. (e and e.name or "?"), 2.0)
+        end
+    end, 6, Color3.fromRGB(168, 85, 247))
+
+addActionCard(pBoss, "Tele Toi Cua Boss Da Chon", "Bay xuyen tuong toi cua/phong Boss hoac Miniboss", "Tele Cua", Color3.fromRGB(217, 119, 6), function()
+    if #State.bossTargets == 0 then scanFloorBossDoors() end
+    if #State.bossTargets == 0 then
+        notify("Boss Door", "Chua thay cua Boss/Miniboss nao!", 2.4)
+        return
+    end
+    State.goBossDoorActive = not State.goBossDoorActive
+    if State.goBossDoorActive then
+        Config.autoFarm = false
+        Config.fly = false
+        flyPad.Visible = false
+        State.goFieldActive = false
+        State.goBossPadActive = false
+        State.goShopActive = false
+        local e = State.bossTargets[State.bossIdx]
+        notify("Boss Door", "Dang bay toi: " .. (e and e.name or "Boss"), 2.4)
+    end
+end, 7)
+
+addActionCard(pBoss, "Quet Boss Dang Spawn", "Kiem tra Workspace.Mobs tim IsBoss / IsMiniBoss", "Quet Ngay", C.accentDark, function()
+    scanFloorBossDoors()
     local live = scanLiveBosses()
     if #live == 0 then
         notify("Quet Boss", "Chua thay Boss song nao trong vung hien tai.", 2.6)
@@ -3784,7 +4492,7 @@ addActionCard(pBoss, "Quet Boss Dang Spawn", "Kiem tra Workspace.Mobs tim IsBoss
         end
         notify("Tim Thay Boss!", table.concat(names, ", "), 3.2)
     end
-end, 6)
+end, 8)
 
 -- ---- TAB: SHOP / NPC ----
 local _, _, shopSummarySub = makeCardBase(pShop, "Cua Hang & NPC Ban Do", "Dang quet danh sach Shop...", 44, 1)
@@ -3887,6 +4595,7 @@ addActionCard(pShop, "Tele Den NPC Shop", "Tu tat Farm va bay xuyen tuong toi NP
         flyPad.Visible = false
         State.goFieldActive = false
         State.goBossPadActive = false
+        State.goBossDoorActive = false
         notify("Shop Tele", "Dang tele toi: " .. entry.name, 2.4)
     else
         State.statusMsg = "Shop Tele: Stopped"
@@ -3936,10 +4645,27 @@ addCycleCard(pMove, "Speed Chay Bo (An Toan)", "Tang toc CFrame theo MoveDirecti
         notify("Safe Speed", "Toc do chay: " .. MOVE_SPEED_PRESETS[Config.moveSpeedIdx].label, 2)
     end, 4, Color3.fromRGB(16, 185, 129))
 
-addStepperCard(pMove, "Chon Waypoint (W1 - W10)", "W3..W10 la bai quai ngoai thanh",
-    function() return "W" .. tostring(Config.waypointIdx) end,
-    function() Config.waypointIdx = (Config.waypointIdx <= 1) and 10 or (Config.waypointIdx - 1) end,
-    function() Config.waypointIdx = (Config.waypointIdx >= 10) and 1 or (Config.waypointIdx + 1) end, 5)
+addStepperCard(pMove, "Chon Waypoint (Theo Tang)", "Tu loc cac Waypoint dang co tren tang hien tai",
+    function()
+        local wp = getValidWaypointIdx(false)
+        return "W" .. tostring(wp)
+    end,
+    function()
+        local list = getAvailableWaypointIndices()
+        local cur = getValidWaypointIdx(false)
+        local pos = 1
+        for i, v in ipairs(list) do if v == cur then pos = i break end end
+        local prevIdx = (pos <= 1) and #list or (pos - 1)
+        Config.waypointIdx = list[prevIdx] or 1
+    end,
+    function()
+        local list = getAvailableWaypointIndices()
+        local cur = getValidWaypointIdx(false)
+        local pos = 1
+        for i, v in ipairs(list) do if v == cur then pos = i break end end
+        local nextIdx = (pos >= #list) and 1 or (pos + 1)
+        Config.waypointIdx = list[nextIdx] or 1
+    end, 5)
 
 addActionCard(pMove, "Di Chuyen Toi Waypoint", "Bay/chay toi Waypoint da chon", "Di Toi WP", Color3.fromRGB(37, 99, 235), function()
     State.goFieldActive = not State.goFieldActive
@@ -3947,6 +4673,7 @@ addActionCard(pMove, "Di Chuyen Toi Waypoint", "Bay/chay toi Waypoint da chon", 
         Config.fly = false
         flyPad.Visible = false
         State.goBossPadActive = false
+        State.goBossDoorActive = false
         State.goShopActive = false
     end
 end, 6)
@@ -3999,8 +4726,10 @@ local function cleanup()
     Config.espMaterials = false
     State.goFieldActive = false
     State.goBossPadActive = false
+    State.goBossDoorActive = false
     State.goShopActive = false
     State.combatLogging = false
+    clearBossSkillWatchers()
 
     local char, root, hum = getCharRootHum()
     if hum then hum.AutoRotate = true end
@@ -4043,7 +4772,7 @@ trackConn(RunService.Stepped:Connect(function()
             end
         end
     end
-    if State.activeSupineCF and root and Config.autoFarm and Config.hitPosMode == "Underground" and not State.retreating then
+    if State.activeSupineCF and root and Config.autoFarm and (Config.hitPosMode == "Underground" or State.bossSkillActive) and not State.retreating then
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
         root.CFrame = State.activeSupineCF
@@ -4070,18 +4799,18 @@ end))
 -- Main Heartbeat (Fly, Safe Speed, Auto Farm / Boss, Mob Gather)
 trackConn(RunService.Heartbeat:Connect(function(dt)
     if State.unloaded then return end
-    local _, root = getCharRootHum()
-    if Config.gomQuai and Config.gomMode == "Vacuum" and not Config.fly and not State.retreating and not State.goFieldActive and not State.goBossPadActive and not State.goShopActive and not State.targetIsBoss then
-        stepMobVacuum(root)
-    elseif next(State.gatherMobCache) ~= nil or #State.gatherHeldParts > 0 then
-        clearGatherState()
-    end
     if Config.fly then
         stepManualFly(dt)
-    elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goShopActive then
+    elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goBossDoorActive or State.goShopActive then
         stepSafeFarm(dt)
     elseif Config.moveSpeedIdx > 1 then
         stepSafeMoveSpeed(dt)
+    end
+    local _, root = getCharRootHum()
+    if Config.gomQuai and Config.gomMode == "Vacuum" and not Config.fly and not State.retreating and not State.goFieldActive and not State.goBossPadActive and not State.goBossDoorActive and not State.goShopActive and not State.targetIsBoss then
+        stepMobVacuum(root)
+    elseif next(State.gatherMobCache) ~= nil or #State.gatherHeldParts > 0 then
+        clearGatherState()
     end
 end))
 
@@ -4101,16 +4830,20 @@ task.spawn(function()
                 end
             end
         end
+        local curFloor, curFloorName, curCatalog = getCurrentFloorInfo()
         local lv, exp = getPlayerLevelExp()
         local char, root, hum = getCharRootHum()
         local hpTxt = (hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth))) or "--"
         local modeTag = Config.autoFarm and (Config.hitPosMode == "Underground" and "Farm:Under" or "Farm:Behind") or (Config.fly and "Fly" or "Idle")
 
-        brandSub.Text = string.format("Lv.%d | %s | %s", lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
-        statusLbl.Text = string.format("HP:%s | Mobs:%d Boss:%d | %s", hpTxt, mobCount, bossCount, State.statusMsg)
-        infoSummarySub.Text = string.format("Bypass: %s (%d fn / %d tbl | Kick:%s)", State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
-        infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai gan: %d | Boss: %d", lv, exp, hpTxt, mobCount, bossCount)
-        bossDumpSub.Text = string.format("F1 Fierce Bull (1519,-2421) | Live Boss: %d | Can Lv.%d", bossCount, Config.bossMinLevel)
+        brandSub.Text = string.format("T%d | Lv.%d | %s | %s", curFloor, lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
+        statusLbl.Text = string.format("T%d | HP:%s | Mobs:%d Boss:%d | %s", curFloor, hpTxt, mobCount, bossCount, State.statusMsg)
+        infoSummarySub.Text = string.format("Tang %d (%s) | Bypass: %s (%d fn / %d tbl | Kick:%s)", curFloor, curFloorName, State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
+        infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai: %d | Boss: %d%s", lv, exp, hpTxt, mobCount, bossCount, curFloor >= 2 and " | T2:XaBoss" or "")
+        bossDumpTitle.Text = string.format("Boss Tang %d (%s)", curFloor, curFloorName)
+        local bossNote = (curCatalog and curCatalog.bossSummary) or "Auto IsBoss / BossFloor"
+        local dodgeNote = State.bossSkillActive and (" | NE SKILL: " .. State.bossSkillReason) or ""
+        bossDumpSub.Text = string.format("%s | Live Boss: %d | Can Lv.%d%s", bossNote, bossCount, Config.bossMinLevel, dodgeNote)
         if State.gatherStatusSub then
             if not Config.gomQuai then
                 State.gatherStatusSub.Text = string.format("Tat | Kieu: %s (%dm)", Config.gomMode == "Vacuum" and "Hut Net" or "Du Quai", Config.gomRadius)
@@ -4169,10 +4902,14 @@ switchTab("Farm")
 bindWorkspaceMobWatchers()
 task.spawn(function()
     runSafeAdonisBypass()
+    installGlobalBossFxListeners()
+    local curF, curFName = getCurrentFloorInfo()
+    getValidWaypointIdx(true)
+    scanFloorBossDoors()
     scanShopNPCs()
     for _, r in ipairs(State.uiRefreshers) do pcall(r) end
     refreshAllMobEsp()
-    notify("monica", "San sang! AC Bypass OK. Nut M hoac (-) de An/Hien menu.", 3.2)
+    notify("monica", string.format("San sang! Tang %d (%s) | AC Bypass OK.", curF, curFName), 3.4)
     task.delay(1.5, function()
         if not State.unloaded then
             dumpCombatScriptsOnce(false)
