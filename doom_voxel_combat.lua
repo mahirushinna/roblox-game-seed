@@ -66,6 +66,8 @@ local cfg = {
     autoSpam = true,
     autoDodge = true,
     autoDashDodge = true,
+    autoNoclipOnFly = true,
+    noclip = false,
     autoArena = true,
     skipDashAndShort = true,
     useSlot4Ult = true,
@@ -902,9 +904,50 @@ local function pushOutOfSafeZone(pos)
     return pos
 end
 
--- Main loop
+-- Main loop & Noclip Stepped handler
 local uiLabels = {}
 local lastStatusUpdate = 0
+local wasNoclipApplied = false
+local restoreColliderNames = {
+    HumanoidRootPart = true,
+    UpperTorso = true,
+    LowerTorso = true,
+    Torso = true,
+    Head = true,
+}
+
+local function restoreCharCollide(ch)
+    if not ch then return end
+    for _, inst in ipairs(ch:GetDescendants()) do
+        if inst:IsA("BasePart") and restoreColliderNames[inst.Name] then
+            inst.CanCollide = true
+        end
+    end
+end
+
+trackConn(RunService.Stepped:Connect(function()
+    local ch = LocalPlayer.Character
+    if not ch then
+        wasNoclipApplied = false
+        return
+    end
+    local hum = getHum(ch)
+    local hrp = getHRP(ch)
+    local inSafe = (not hrp) or (ch:GetAttribute("OnSanctuary") == true) or isInSafeZone(hrp.Position)
+    local wantNoclip = (hum and hum.Health > 0 and hrp) and ((cfg.noclip) or (cfg.autoHunt and cfg.autoNoclipOnFly and not inSafe))
+
+    if wantNoclip then
+        wasNoclipApplied = true
+        for _, inst in ipairs(ch:GetDescendants()) do
+            if inst:IsA("BasePart") and inst.CanCollide then
+                inst.CanCollide = false
+            end
+        end
+    elseif wasNoclipApplied then
+        wasNoclipApplied = false
+        restoreCharCollide(ch)
+    end
+end))
 
 trackConn(RunService.Heartbeat:Connect(function(dt)
     stepProjectiles(dt)
@@ -1194,6 +1237,12 @@ local function addToggle(labelText, key)
         end
         if key == "autoHunt" and not cfg.autoHunt then
             destroyFlightConstraints()
+            if not cfg.noclip then
+                restoreCharCollide(LocalPlayer.Character)
+            end
+        end
+        if (key == "noclip" or key == "autoNoclipOnFly") and not cfg.noclip and not (cfg.autoHunt and cfg.autoNoclipOnFly) then
+            restoreCharCollide(LocalPlayer.Character)
         end
     end)
 end
@@ -1277,6 +1326,8 @@ end
 
 addToggle("Auto Khiên (Auto Shield)", "autoShield")
 addToggle("Auto Bay & Truy Sát (Sky Hunt)", "autoHunt")
+addToggle("Noclip Khi Bay (Auto Noclip)", "autoNoclipOnFly")
+addToggle("Noclip Tự Do (Always Noclip)", "noclip")
 addToggle("Auto Spam Kỹ Năng (No Shield)", "autoSpam")
 addToggle("Auto Né Chiêu (Dodge)", "autoDodge")
 addToggle("Auto Lướt Né (Dash Dodge)", "autoDashDodge")
@@ -1320,6 +1371,7 @@ end))
 local function cleanupAll()
     setShieldWanted(false)
     destroyFlightConstraints()
+    restoreCharCollide(LocalPlayer.Character)
     for _, c in ipairs(conns) do
         pcall(function() c:Disconnect() end)
     end
