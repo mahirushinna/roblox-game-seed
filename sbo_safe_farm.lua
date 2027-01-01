@@ -1,9 +1,9 @@
 --[[
-    monica | SBO:R Safe Hub v2.9
+    monica | SBO:R Safe Hub v3.0
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Fluent Dark UI ("monica") with floating Hide/Show pill + (-) minimize button + toast notifications
-    - Auto Farm Straight-Line Boss Route: fly directly toward Boss road, stop to kill mobs along the way, never hit Boss unless Auto Boss is ON
-    - Mob Gather (Experimental): Vacuum (NetOwner CFrame pull) & AggroLure + Safe Auto Skill (KeyF lock-free 4-layer trigger)
+    - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather & 120 st/s default Fly Speed
+    - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Combat Script Diagnostic (sbor_combat_debug.txt)
     - Safe Move Speed assist + Boss Scanner & Auto Boss by Player Level + Shop Tele + ESP + Fly + Safe Noclip
 ]]
 
@@ -98,8 +98,8 @@ local Config = {
     -- Movement / Fly / Speed
     fly = false,
     noclip = false,
-    flySpeedIdx = 1,
-    flySpeed = 38,
+    flySpeedIdx = 4,
+    flySpeed = 120,
     moveSpeedIdx = 1, -- 1 = Off
     waypointIdx = 3,
 
@@ -119,11 +119,11 @@ local Config = {
     resumeHpPct = 0.70,
     targetFilter = "",
 
-    -- Mob Gather (Experimental)
+    -- Mob Gather (Integrated 150m with Auto Farm)
     gomQuai = false,
     gomMode = "Vacuum",       -- "Vacuum" | "AggroLure"
-    gomRadius = 70,
-    gomMaxMobs = 8,
+    gomRadius = 150,
+    gomMaxMobs = 12,
 
     -- Boss
     autoBoss = false,
@@ -216,6 +216,8 @@ local State = {
     oldFireServer = nil,
     oldInvokeServer = nil,
     combatLogs = {},
+    combatDumped = false,
+    combatDumping = false,
     uiRefreshers = {},
     toastFn = nil,
 }
@@ -2013,13 +2015,31 @@ local function stepMobVacuum(myRoot)
             end
         end
         if not keepAnchor then
-            local nearest = collectGatherMobs(myRoot.Position, Config.farmRange, 1)
-            if #nearest > 0 then
-                anchor = nearest[1].root.Position
+            local searchCap = (Config.farmRouteMode == "BossLine")
+                and math.max(Config.encounterRadius, Config.gomRadius)
+                or Config.farmRange
+            local prefRoot = nil
+            if State.currentTarget and isMobAliveModel(State.currentTarget) then
+                local tMeta = resolveMobMeta(State.currentTarget, false)
+                if not tMeta.isBoss then
+                    local tr = getMobRootAndHum(State.currentTarget)
+                    if tr and (tr.Position - myRoot.Position).Magnitude <= searchCap * 1.25 then
+                        prefRoot = tr
+                    end
+                end
+            end
+            if prefRoot then
+                anchor = prefRoot.Position
                 State.gatherAnchor = anchor
             else
-                anchor = nil
-                State.gatherAnchor = nil
+                local nearest = collectGatherMobs(myRoot.Position, searchCap, 1)
+                if #nearest > 0 then
+                    anchor = nearest[1].root.Position
+                    State.gatherAnchor = anchor
+                else
+                    anchor = nil
+                    State.gatherAnchor = nil
+                end
             end
         end
     end
@@ -2243,7 +2263,9 @@ local function stepSafeFarm(dt)
     end
 
     local lv = getPlayerLevelExp()
-    local encounterCap = (Config.farmRouteMode == "BossLine") and Config.encounterRadius or Config.farmRange
+    local encounterCap = (Config.farmRouteMode == "BossLine")
+        and (Config.gomQuai and math.max(Config.encounterRadius, Config.gomRadius) or Config.encounterRadius)
+        or Config.farmRange
     local mob, isBoss = findBestMob(root.Position, encounterCap)
 
     -- In Circle mode only: periodically roam F1 Boss pad if Auto Boss + enough level
@@ -2610,6 +2632,183 @@ local function runCombatRemoteCapture10s()
         State.statusMsg = "Saved " .. #State.combatLogs .. " combat calls"
         notify("Combat Log", "Da luu " .. #State.combatLogs .. " remote call!", 2.8)
     end)
+end
+
+-- Safe read-only Combat & Hitbox script diagnostic (no __namecall hook)
+local function dumpCombatScriptsOnce(force)
+    if State.combatDumping then return end
+    if State.combatDumped and not force then return end
+    if not fn_writefile then return end
+    State.combatDumping = true
+
+    pcall(function()
+        local lines = {}
+        table.insert(lines, "=== SBO:R Combat & Multi-Hit Diagnostic ===")
+
+        local char = LocalPlayer.Character
+        if char then
+            local sword = char:FindFirstChild("Sword") or char:FindFirstChildOfClass("Tool")
+            if sword then
+                table.insert(lines, "Weapon: " .. sword:GetFullName() .. " (" .. sword.ClassName .. ")")
+                for _, d in ipairs(sword:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        table.insert(lines, string.format("  Part %s (%s) Size=(%.2f,%.2f,%.2f) Touch=%s Query=%s",
+                            d.Name, d.ClassName, d.Size.X, d.Size.Y, d.Size.Z, tostring(d.CanTouch), tostring(d.CanQuery)))
+                    end
+                end
+            else
+                table.insert(lines, "Weapon: nil (chua rut kiem)")
+            end
+        end
+
+        local atkBtn = findGuiButton({ "MobileAttackButton" })
+        if atkBtn and fn_getconnections then
+            table.insert(lines, "-- MobileAttackButton: " .. atkBtn:GetFullName() .. " --")
+            for _, sName in ipairs({ "MouseButton1Down", "Activated", "MouseButton1Click", "TouchTap", "InputBegan" }) do
+                local okS, sig = pcall(function() return atkBtn[sName] end)
+                if okS and sig then
+                    local okC, conns = pcall(fn_getconnections, sig)
+                    if okC and type(conns) == "table" and #conns > 0 then
+                        table.insert(lines, string.format("  Signal %s: %d conn(s)", sName, #conns))
+                        for ci, c in ipairs(conns) do
+                            local fn = c and c.Function
+                            if type(fn) == "function" then
+                                local info = fn_getinfo and safeCall(fn_getinfo, fn) or nil
+                                local src = info and tostring(info.short_src or info.source or "?") or "?"
+                                table.insert(lines, string.format("    [%d] src=%s name=%s", ci, src, tostring(info and info.name or "")))
+                                if fn_getconstants and not (fn_iscclosure and fn_iscclosure(fn)) then
+                                    local okK, ks = pcall(fn_getconstants, fn)
+                                    if okK and type(ks) == "table" then
+                                        local kParts = {}
+                                        for k, v in pairs(ks) do
+                                            if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+                                                table.insert(kParts, tostring(k) .. "=" .. string.sub(tostring(v), 1, 40))
+                                            end
+                                        end
+                                        table.insert(lines, "      Consts: " .. table.concat(kParts, ", "))
+                                    end
+                                end
+                                if fn_getupvalues and not (fn_iscclosure and fn_iscclosure(fn)) then
+                                    local okU, ups = pcall(fn_getupvalues, fn)
+                                    if okU and type(ups) == "table" then
+                                        local uParts = {}
+                                        for k, v in pairs(ups) do
+                                            table.insert(uParts, tostring(k) .. "=" .. typeof(v) .. "(" .. string.sub(tostring(v), 1, 32) .. ")")
+                                        end
+                                        table.insert(lines, "      Upvals: " .. table.concat(uParts, ", "))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Scan Lua closures touching combat remotes / raycast / hitbox constants
+        if fn_getgc and fn_getconstants then
+            table.insert(lines, "-- GC Combat Closures --")
+            local okG, objs = pcall(fn_getgc, false)
+            local hits = 0
+            local mySrc = fn_getinfo and safeCall(function() return fn_getinfo(function() end).short_src end) or nil
+            local interesting = {
+                DamageMob = true, SwordConn = true, CombatAction = true,
+                RayTouchPart = true, RayService = true, BladePart = true,
+                SwordSkillActive = true, UseSwordSkill = true, MaxTargets = true,
+            }
+            if okG and type(objs) == "table" then
+                for _, obj in ipairs(objs) do
+                    if type(obj) == "function" and not (fn_iscclosure and safeCall(fn_iscclosure, obj)) then
+                        local okK, ks = pcall(fn_getconstants, obj)
+                        if okK and type(ks) == "table" then
+                            local matchedKey = nil
+                            for _, v in pairs(ks) do
+                                if type(v) == "string" and interesting[v] then
+                                    matchedKey = v
+                                    break
+                                end
+                            end
+                            if matchedKey then
+                                local info = fn_getinfo and safeCall(fn_getinfo, obj) or nil
+                                local src = info and tostring(info.short_src or "?") or "?"
+                                if not mySrc or src ~= mySrc then
+                                    hits = hits + 1
+                                    local kParts = {}
+                                    for k, v in pairs(ks) do
+                                        if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+                                            table.insert(kParts, tostring(k) .. "=" .. string.sub(tostring(v), 1, 36))
+                                        end
+                                    end
+                                    table.insert(lines, string.format("  [GC#%d hit=%s] src=%s line=%s",
+                                        hits, matchedKey, src, tostring(info and (info.currentline or info.linedefined) or "?")))
+                                    table.insert(lines, "    Consts: " .. table.concat(kParts, ", "))
+                                    if hits >= 25 then break end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Decompile targeted SBO:R combat scripts spaced out gently
+        if fn_decompile then
+            local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            local chud = pgui and pgui:FindFirstChild("CombatHUD")
+            local cli = pgui and pgui:FindFirstChild("CLIENT")
+            local rt = cli and cli:FindFirstChild("Runtime")
+            local mods = ReplicatedStorage:FindFirstChild("Modules")
+            local mUtil = mods and mods:FindFirstChild("Utility")
+            local mShared = mods and mods:FindFirstChild("Shared")
+            local mMeta = mods and mods:FindFirstChild("Metadata")
+            local mCData = mMeta and mMeta:FindFirstChild("CombatData")
+            local rayMgr = mShared and mShared:FindFirstChild("RaycastManager")
+
+            local targets = {
+                { "CombatHUD.CombatClient", chud and chud:FindFirstChild("CombatClient") },
+                { "CombatHUD.M1Step", chud and chud:FindFirstChild("M1Step") },
+                { "CombatHUD.CriticalClient", chud and chud:FindFirstChild("CriticalClient") },
+                { "CombatHUD.DashStrike", chud and chud:FindFirstChild("DashStrike") },
+                { "CLIENT.M07_SwordConnectLegacy", rt and rt:FindFirstChild("M07_SwordConnectLegacy") },
+                { "CLIENT.M20_TargetingCombat", rt and rt:FindFirstChild("M20_TargetingCombat") },
+                { "CLIENT.ButtonBindings", rt and rt:FindFirstChild("ButtonBindings") },
+                { "CLIENT.MobileGamepadUI", rt and rt:FindFirstChild("MobileGamepadUI") },
+                { "Modules.Utility.RayTouchPart", mUtil and mUtil:FindFirstChild("RayTouchPart") },
+                { "Modules.Shared.RaycastManager", rayMgr },
+                { "Modules.Shared.RayService", rayMgr and rayMgr:FindFirstChild("RayService") },
+                { "Modules.Shared.CombatSpecs", mShared and mShared:FindFirstChild("CombatSpecs") },
+                { "Modules.Metadata.CombatData", mCData and mCData:FindFirstChild("CombatData") },
+            }
+
+            for _, pair in ipairs(targets) do
+                if State.unloaded then break end
+                local label, scr = pair[1], pair[2]
+                if scr then
+                    local okD, src = pcall(fn_decompile, scr)
+                    local s = okD and tostring(src or "") or ("ERR: " .. tostring(src))
+                    if #s > 30000 then
+                        s = string.sub(s, 1, 30000) .. "\n-- [TRUNCATED " .. #s .. " bytes]"
+                    end
+                    table.insert(lines, "\n==== " .. label .. " (ok=" .. tostring(okD) .. ", len=" .. #s .. ") ====")
+                    table.insert(lines, s)
+                    task.wait(0.20)
+                else
+                    table.insert(lines, "\n==== " .. label .. " (NOT FOUND) ====")
+                end
+            end
+        end
+
+        if fn_isfolder and fn_makefolder and not fn_isfolder("AI_GameDump") then
+            fn_makefolder("AI_GameDump")
+        end
+        fn_writefile("AI_GameDump/sbor_combat_debug.txt", table.concat(lines, "\n"))
+        State.combatDumped = true
+        if force then
+            notify("Combat Debug", "Da luu AI_GameDump/sbor_combat_debug.txt!", 2.8)
+        end
+    end)
+
+    State.combatDumping = false
 end
 
 -- =========================================================================
@@ -3327,9 +3526,12 @@ end, 3)
 addActionCard(pInfo, "Ghi Remote Combat (10s)", "Luu DamageMob / SwordConn vao AI_GameDump", "Capture 10s", Color3.fromRGB(59, 130, 246), function()
     runCombatRemoteCapture10s()
 end, 4)
+addActionCard(pInfo, "Phan Tich Code Danh Quai", "Dump CombatClient / M07 / RayTouchPart ra AI_GameDump", "Dump Combat", Color3.fromRGB(14, 165, 233), function()
+    task.spawn(function() dumpCombatScriptsOnce(true) end)
+end, 5)
 
 -- ---- TAB: FARM ----
-addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, gap quai dung lai danh",
+addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, tu gom quai 150m & dung lai danh",
     function() return Config.autoFarm end,
     function(v)
         Config.autoFarm = v
@@ -3338,6 +3540,8 @@ addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, gap quai dung lai
         if not v then
             State.bossRouteStartPos = nil
             State.bossRouteLeg = "ToBoss"
+            Config.gomQuai = false
+            clearGatherState()
             if State.wasSubmerged then
                 local char, root = getCharRootHum()
                 surfaceAboveGround(char, root)
@@ -3346,12 +3550,16 @@ addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, gap quai dung lai
         else
             Config.fly = false
             flyPad.Visible = false
+            Config.gomQuai = true
+            Config.gomRadius = 150
+            resetLureBatch()
             local _, r = getCharRootHum()
             State.bossRouteStartPos = r and r.Position or nil
             State.bossRouteLeg = "ToBoss"
-            State.statusMsg = "Auto Farm: ON (" .. Config.hitPosMode .. ")"
+            State.statusMsg = "Auto Farm: ON (" .. Config.hitPosMode .. " | Gom 150m)"
         end
-        notify("Auto Farm", v and ("Bat Farm (" .. (Config.farmRouteMode == "BossLine" and "Thang -> Boss" or "Vong WP") .. ")") or "Da tat Auto Farm", 2)
+        for _, r in ipairs(State.uiRefreshers) do pcall(r) end
+        notify("Auto Farm", v and ("Bat Farm + Gom Quai 150m (" .. (Config.farmRouteMode == "BossLine" and "Thang -> Boss" or "Vong WP") .. ")") or "Da tat Auto Farm & Gom Quai", 2.2)
     end, 1)
 
 addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem len",
@@ -3376,7 +3584,7 @@ addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.
     function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
     function() Config.underDepth = math.min(8.0, Config.underDepth + 0.5) end, 3)
 
-addToggleCard(pFarm, "Gom Quai (Thu Nghiem)", "Gom quai quanh 1 diem roi chui xuong dat chem",
+addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm Level (co the tat/doi kieu)",
     function() return Config.gomQuai end,
     function(v)
         Config.gomQuai = v
@@ -3805,6 +4013,8 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     local _, root = getCharRootHum()
     if Config.gomQuai and Config.gomMode == "Vacuum" and not Config.fly and not State.retreating and not State.goFieldActive and not State.goBossPadActive and not State.goShopActive and not State.targetIsBoss then
         stepMobVacuum(root)
+    elseif next(State.gatherMobCache) ~= nil or #State.gatherHeldParts > 0 then
+        clearGatherState()
     end
     if Config.fly then
         stepManualFly(dt)
@@ -3903,4 +4113,9 @@ task.spawn(function()
     for _, r in ipairs(State.uiRefreshers) do pcall(r) end
     refreshAllMobEsp()
     notify("monica", "San sang! AC Bypass OK. Nut M hoac (-) de An/Hien menu.", 3.2)
+    task.delay(1.5, function()
+        if not State.unloaded then
+            dumpCombatScriptsOnce(false)
+        end
+    end)
 end)
