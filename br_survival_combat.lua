@@ -51,11 +51,12 @@ if not Net or not Net.packets then return end
 
 -- Config
 local cfg = {
-    -- Auto Clear Map
+    -- Auto Clear Map (Safe Anti-Ban defaults)
     autoClear = false,       -- Auto Drop -> Open Epic/Leg Chests -> Grab Guns -> Sky Hunt + Auto AimKill
     prioritizeLowHp = true,  -- Uu tien ke dich it mau (HP + Shield thap nhat)
-    autoFlySpeed = 220,      -- Toc do bay (studs/s)
-    autoFlyHeight = 95,      -- Do cao bay tren troi (studs)
+    neverHeadshot = true,    -- Cam ban vao dau (luon giu 0% Headshot tranh 0xD512)
+    autoFlySpeed = 75,       -- Toc do bay an toan (studs/s, tranh speedhack flag)
+    autoFlyHeight = 34,      -- Do cao thoai (~12-20 do, tranh ban thang tu dinh dau)
     autoChestGoal = 3,       -- So ruong uu tien mo toi da khi bat dau/chua du sung tim/vang
     -- ESP
     espBox = true,
@@ -67,17 +68,17 @@ local cfg = {
     -- Aim
     aimSlide = true,      -- Dan duoi (Silent Aim + Tracer redirect)
     aimKill = false,      -- Aim Kill (Free Fire Kill Aura style)
-    aimPart = "Torso",    -- Fixed to Torso per user request ("aim vao than")
+    aimPart = "LowerTorso", -- Luon nham than duoi / hong (0% Headshot)
     wallCheck = true,     -- Respect server LOS/Penetration (AC safe)
-    smartPeek = true,     -- Micro peek offset (<= 3.2 studs) over low cover when LOS clear
+    smartPeek = false,    -- Keep OFF for strict origin integrity (no muzzle spoof)
     ignoreKnocked = false,
     ignoreSpawnProt = true,
     autoEquipGun = true,  -- Aim Kill auto-switches from Fists to a gun in loadout
     autoReload = true,
     -- Ranges & FOV
-    fovRadius = 210,
+    fovRadius = 175,
     drawFov = true,
-    killRange = 360,
+    killRange = 230,
     maxPredictVel = 75,
 }
 
@@ -266,12 +267,50 @@ end
 
 local function getTorsoPart(model)
     if not model then return nil end
-    -- Strictly aim at torso ("aim vao than")
-    return model:FindFirstChild("UpperTorso")
+    -- Strictly aim at LowerTorso / Root (well below Head to avoid accidental headshots)
+    return model:FindFirstChild("LowerTorso")
         or model:FindFirstChild("HumanoidRootPart")
         or model:FindFirstChild("Torso")
-        or model:FindFirstChild("LowerTorso")
+        or model:FindFirstChild("LeftUpperLeg")
+        or model:FindFirstChild("UpperTorso")
         or model.PrimaryPart
+end
+
+local function collectBodyCandidatePoints(model)
+    local pts = {}
+    if not model then return pts end
+    local lt = model:FindFirstChild("LowerTorso")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    local ut = model:FindFirstChild("UpperTorso")
+    local torso = model:FindFirstChild("Torso")
+    local lLeg = model:FindFirstChild("LeftUpperLeg")
+    local rLeg = model:FindFirstChild("RightUpperLeg")
+
+    if lt and lt:IsA("BasePart") then
+        table.insert(pts, lt.Position - Vector3.new(0, 0.15, 0))
+    end
+    if hrp and hrp:IsA("BasePart") then
+        table.insert(pts, hrp.Position - Vector3.new(0, 0.45, 0))
+    end
+    if torso and torso:IsA("BasePart") then
+        table.insert(pts, torso.Position - Vector3.new(0, 0.45, 0))
+    end
+    if lLeg and lLeg:IsA("BasePart") then
+        table.insert(pts, lLeg.Position)
+    end
+    if rLeg and rLeg:IsA("BasePart") then
+        table.insert(pts, rLeg.Position)
+    end
+    if ut and ut:IsA("BasePart") then
+        table.insert(pts, ut.Position - Vector3.new(0, 0.72, 0))
+    end
+    if #pts == 0 then
+        local fallback = getTorsoPart(model)
+        if fallback then
+            table.insert(pts, fallback.Position - Vector3.new(0, 0.35, 0))
+        end
+    end
+    return pts
 end
 
 local function isInLobbyArea(pos)
@@ -426,16 +465,52 @@ local function simulateTrajectoryDrop(origin, dirUnit, speed, flightTime)
         pos, vel = stepProjectileSim(pos, vel, rem)
     end
     local idealStraight = origin + dirUnit * (speed * flightTime)
-    return pos - idealStraight
+    return pos - idealStraight, vel
 end
 
-local function computeBallisticAim(origin, targetEntry, weaponCfg)
-    local targetPos = targetEntry.torso.Position
+local bodyCheckParams = RaycastParams.new()
+bodyCheckParams.FilterType = Enum.RaycastFilterType.Include
+bodyCheckParams.RespectCanCollide = false
+
+local function isPartHeadOrAccessory(inst, targetModel)
+    if not inst or not targetModel or not inst:IsDescendantOf(targetModel) then
+        return false
+    end
+    if inst.Name == "Head" then return true end
+    local acc = inst:FindFirstAncestorWhichIsA("Accessory")
+    if acc and acc:IsDescendantOf(targetModel) then
+        local head = targetModel:FindFirstChild("Head")
+        if head and inst.Position.Y >= head.Position.Y - 0.8 then
+            return true
+        end
+    end
+    return false
+end
+
+local function isArrivalSafeFromHead(targetPoint, incomingUnit, targetEntry)
+    if not cfg.neverHeadshot then return true end
+    if not targetEntry or not targetEntry.model then return false end
+    bodyCheckParams.FilterDescendantsInstances = { targetEntry.model }
+    local startCheck = targetPoint - incomingUnit * 4.5
+    local hit = workspace:Raycast(startCheck, incomingUnit * 7.5, bodyCheckParams)
+    if not hit then
+        return true
+    end
+    if isPartHeadOrAccessory(hit.Instance, targetEntry.model) then
+        return false
+    end
+    local head = targetEntry.model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") and hit.Position.Y >= (head.Position.Y - head.Size.Y * 0.6) then
+        return false
+    end
+    return true
+end
+
+local function solvePointBallisticAim(origin, targetPos, targetEntry, weaponCfg)
     local vel = targetEntry.hrp.AssemblyLinearVelocity
     if vel.Magnitude > cfg.maxPredictVel then
         vel = vel.Unit * cfg.maxPredictVel
     end
-    -- Zero tiny vertical jitter while grounded
     if math.abs(vel.Y) < 2 then
         vel = Vector3.new(vel.X, 0, vel.Z)
     end
@@ -443,22 +518,25 @@ local function computeBallisticAim(origin, targetEntry, weaponCfg)
     local projCfg = weaponCfg and weaponCfg.Projectile
     if not projCfg or not projCfg.Velocity or projCfg.Velocity <= 0 then
         local d = targetPos - origin
-        if d.Magnitude < 1e-4 then return Vector3.new(0, 0, -1), targetPos end
-        return d.Unit, targetPos
+        if d.Magnitude < 1e-4 then return Vector3.new(0, 0, -1), targetPos, Vector3.new(0, 0, -1) end
+        local u = d.Unit
+        return u, targetPos, u
     end
 
     local speed = projCfg.Velocity
     local aimPos = targetPos
+    local predTarget = targetPos
     local dist = (aimPos - origin).Magnitude
     local flightTime = dist / speed
+    local arrivalVel = (targetPos - origin).Unit * speed
 
-    -- 2-pass exact ballistic solver accounting for gravity, drag, lift, and target velocity
     for _ = 1, 2 do
-        local predTarget = targetPos + vel * math.min(flightTime, 1.5)
+        predTarget = targetPos + vel * math.min(flightTime, 1.5)
         local directVec = predTarget - origin
         if directVec.Magnitude < 1e-4 then break end
         local dirTry = directVec.Unit
-        local dropDelta = simulateTrajectoryDrop(origin, dirTry, speed, math.min(flightTime, 1.8))
+        local dropDelta, endVel = simulateTrajectoryDrop(origin, dirTry, speed, math.min(flightTime, 1.8))
+        arrivalVel = endVel
         aimPos = predTarget - dropDelta
         local newVec = aimPos - origin
         if newVec.Magnitude > 1e-4 then
@@ -468,9 +546,21 @@ local function computeBallisticAim(origin, targetEntry, weaponCfg)
 
     local finalVec = aimPos - origin
     if finalVec.Magnitude < 1e-4 then
-        return Vector3.new(0, 0, -1), targetPos
+        return Vector3.new(0, 0, -1), targetPos, Vector3.new(0, 0, -1)
     end
-    return finalVec.Unit, aimPos
+    local arrUnit = arrivalVel.Magnitude > 1e-4 and arrivalVel.Unit or finalVec.Unit
+    return finalVec.Unit, aimPos, arrUnit, predTarget
+end
+
+local function computeBallisticAim(origin, targetEntry, weaponCfg)
+    local candidates = collectBodyCandidatePoints(targetEntry.model)
+    for _, pt in ipairs(candidates) do
+        local dir, aimPos, arrUnit, predPt = solvePointBallisticAim(origin, pt, targetEntry, weaponCfg)
+        if isArrivalSafeFromHead(predPt or pt, arrUnit or dir, targetEntry) then
+            return dir, aimPos
+        end
+    end
+    return nil, nil
 end
 
 local losParams = RaycastParams.new()
@@ -496,13 +586,17 @@ local function isPartOfModel(inst, model)
 end
 
 local function canHitFromOrigin(origin, targetEntry, penetration)
+    local candidates = collectBodyCandidatePoints(targetEntry.model)
+    local targetPos = candidates[1] or targetEntry.torso.Position
+    local dir = targetPos - origin
+    local dist = dir.Magnitude
+    if dist < 2 then
+        return isArrivalSafeFromHead(targetPos, Vector3.new(0, 0, -1), targetEntry)
+    end
+
     if not cfg.wallCheck then
         return true
     end
-    local targetPos = targetEntry.torso.Position
-    local dir = targetPos - origin
-    local dist = dir.Magnitude
-    if dist < 2 then return true end
 
     losParams.FilterDescendantsInstances = buildIgnoreList()
     local pen = type(penetration) == "number" and penetration or 0
@@ -511,6 +605,9 @@ local function canHitFromOrigin(origin, targetEntry, penetration)
         return true
     end
     if isPartOfModel(hit.Instance, targetEntry.model) then
+        if isPartHeadOrAccessory(hit.Instance, targetEntry.model) then
+            return false
+        end
         return true
     end
     -- Try exact server penetration logic
@@ -538,8 +635,11 @@ local function canHitFromOrigin(origin, targetEntry, penetration)
         end
         curParams:AddToFilter(hit.Instance)
         hit = workspace:Raycast(origin, dir, curParams)
-        if not hit or isPartOfModel(hit.Instance, targetEntry.model) then
+        if not hit then
             return true
+        end
+        if isPartOfModel(hit.Instance, targetEntry.model) then
+            return not isPartHeadOrAccessory(hit.Instance, targetEntry.model)
         end
     end
 
@@ -660,15 +760,17 @@ local function selectAimSlideTarget(baseRay)
 
     if best then
         local dir, aimPos = computeBallisticAim(bestOrigin, best, wCfg)
-        return best, bestOrigin, dir, aimPos
+        if dir then
+            return best, bestOrigin, dir, aimPos
+        end
     end
     return nil, nil, nil, nil
 end
 
 local function selectAimKillTarget(origin, maxRange, pen, wCfg)
     local enemies = collectEnemies(false)
-    local best, bestScore, bestOrigin = nil, math.huge, nil
-    local rangeLimit = math.min(cfg.killRange, maxRange * 0.98)
+    local best, bestScore, bestOrigin, bestDir, bestAimPos = nil, math.huge, nil, nil, nil
+    local rangeLimit = math.min(cfg.killRange, maxRange * 0.95)
     local lowHpMode = cfg.prioritizeLowHp or cfg.autoClear
 
     for _, e in ipairs(enemies) do
@@ -676,26 +778,29 @@ local function selectAimKillTarget(origin, maxRange, pen, wCfg)
         if dist3D <= rangeLimit then
             local useOrig, okHit = resolveBestOriginForTarget(origin, e, pen)
             if okHit then
-                local totalHp = e.hp + e.shields
-                local score
-                if lowHpMode then
-                    -- Strictly prioritize lowest total HP, with knock penalty & slight distance tie-breaker
-                    score = totalHp + (e.knocked and 85 or 0) + (dist3D * 0.02)
-                else
-                    score = dist3D + (e.knocked and 85 or 0) + (e.hp * 0.15)
-                end
-                if score < bestScore then
-                    bestScore = score
-                    best = e
-                    bestOrigin = useOrig
+                local dir, aimPos = computeBallisticAim(useOrig, e, wCfg)
+                if dir then
+                    local totalHp = e.hp + e.shields
+                    local score
+                    if lowHpMode then
+                        score = totalHp + (e.knocked and 85 or 0) + (dist3D * 0.02)
+                    else
+                        score = dist3D + (e.knocked and 85 or 0) + (e.hp * 0.15)
+                    end
+                    if score < bestScore then
+                        bestScore = score
+                        best = e
+                        bestOrigin = useOrig
+                        bestDir = dir
+                        bestAimPos = aimPos
+                    end
                 end
             end
         end
     end
 
-    if best then
-        local dir, aimPos = computeBallisticAim(bestOrigin, best, wCfg)
-        return best, bestOrigin, dir, aimPos
+    if best and bestDir then
+        return best, bestOrigin, bestDir, bestAimPos
     end
     return nil, nil, nil, nil
 end
@@ -776,20 +881,17 @@ if Net.packets.GQvD7hNh33MTxxMt and type(Net.packets.GQvD7hNh33MTxxMt.send) == "
                     local _, _, _, wCfg = getWeaponOriginAndStats(firstRay)
                     for i = 1, #rays do
                         local r = rays[i]
-                        local rOrig = useOrig
-                        -- Keep original distance scaling so weapon range validation matches
+                        -- Keep authentic muzzle/character ray.Origin so server origin checks always pass
+                        local rOrig = (r and r.Origin) or useOrig
                         local rDist = (r and r.Direction and r.Direction.Magnitude > 1) and r.Direction.Magnitude or ((tgt.torso.Position - rOrig).Magnitude)
                         local d = dir
                         if #rays > 1 and wCfg and wCfg.Projectile and wCfg.Projectile.Bullets then
-                            -- Minimal deterministic micro-cone on multi-pellet shotgun while still dead on torso
-                            local jx = ((i % 3) - 1) * 0.0025
-                            local jy = ((math.floor(i / 3) % 3) - 1) * 0.0025
+                            -- Keep pellet spread strictly horizontal/downward (jy <= 0) so pellets never touch Head
+                            local jx = ((i % 3) - 1) * 0.0022
+                            local jy = -((math.floor(i / 3) % 3) * 0.0014)
                             d = (dir + Vector3.new(jx, jy, 0)).Unit
                         end
                         rays[i] = Ray.new(rOrig, d * rDist)
-                    end
-                    if pkt.vfxOrigin and (useOrig - pkt.vfxOrigin).Magnitude <= 6 then
-                        pkt.vfxOrigin = useOrig
                     end
                 end
             end
@@ -798,13 +900,12 @@ if Net.packets.GQvD7hNh33MTxxMt and type(Net.packets.GQvD7hNh33MTxxMt.send) == "
     end)
 end
 
--- 3) Sync outgoing AimIK lookVector with locked target during shots so server angle matches bullet
+-- 3) Sync outgoing AimIK lookVector with locked target during shots (preserve natural recoil)
 if Net.packets.TdivWwgbyQgD0Auy and type(Net.packets.TdivWwgbyQgD0Auy.send) == "function" then
     hookLuaField(Net.packets.TdivWwgbyQgD0Auy, "send", function(orig)
         return function(pkt, ...)
             if not isUnloaded and (cfg.aimSlide or cfg.aimKill) and type(pkt) == "table" and activeOverrideDir and os.clock() < overrideExpiresAt then
                 pkt.lookVector = activeOverrideDir
-                pkt.recoil = 0
             end
             return orig(pkt, ...)
         end
@@ -900,12 +1001,20 @@ local autoState = {
     chestsOpenedCount = 0,
     lootPhaseDone = false,
     lastDropSend = 0,
-    savedCollide = {},      -- [BasePart] = bool
+    savedCollide = {},      -- kept for compatibility
+    linearVel = nil,
     isFlying = false,
     orbitSeed = math.random() * 6.28,
 }
 
 local function restoreCollision()
+    if autoState.linearVel then
+        pcall(function()
+            autoState.linearVel.Enabled = false
+            autoState.linearVel:Destroy()
+        end)
+        autoState.linearVel = nil
+    end
     for part, orig in pairs(autoState.savedCollide) do
         if typeof(part) == "Instance" and part.Parent then
             pcall(function() part.CanCollide = orig end)
@@ -915,16 +1024,65 @@ local function restoreCollision()
     autoState.isFlying = false
 end
 
-local function setCharacterNoCollide(ch)
-    if not ch then return end
-    for _, desc in ipairs(ch:GetDescendants()) do
-        if desc:IsA("BasePart") and desc.CanCollide then
-            if autoState.savedCollide[desc] == nil then
-                autoState.savedCollide[desc] = true
+local function ensureFlightMover(hrp)
+    if not hrp or not hrp.Parent then return nil end
+    local att = hrp:FindFirstChild("RootAttachment") or hrp:FindFirstChildOfClass("Attachment")
+    if not att then return nil end
+    if not autoState.linearVel or autoState.linearVel.Parent ~= hrp then
+        if autoState.linearVel then
+            pcall(function() autoState.linearVel:Destroy() end)
+        end
+        local lv = Instance.new("LinearVelocity")
+        lv.Name = "SysGlideVel"
+        lv.MaxForce = 120000
+        lv.RelativeTo = Enum.ActuatorRelativeTo.World
+        lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+        lv.VectorVelocity = Vector3.zero
+        lv.Attachment0 = att
+        lv.Enabled = true
+        lv.Parent = hrp
+        autoState.linearVel = lv
+    end
+    autoState.linearVel.Attachment0 = att
+    autoState.linearVel.Enabled = true
+    return autoState.linearVel
+end
+
+local navRayParams = RaycastParams.new()
+navRayParams.FilterType = Enum.RaycastFilterType.Exclude
+navRayParams.CollisionGroup = "Characters"
+navRayParams.RespectCanCollide = true
+
+local function computeObstacleFreeVelocity(myPos, dest, ch, maxSpd)
+    local delta = dest - myPos
+    local dist = delta.Magnitude
+    if dist <= 3.0 then
+        -- Smooth hover hold with slight anti-gravity damping
+        return delta * 4.5
+    end
+    local dir = delta.Unit
+    navRayParams.FilterDescendantsInstances = { ch }
+    local lookDist = math.min(dist, 22)
+    local hit = workspace:Raycast(myPos, dir * lookDist, navRayParams)
+    if hit then
+        -- Obstacle ahead: never noclip through walls! Check overhead and steer UP/AROUND cleanly
+        local upHit = workspace:Raycast(myPos, Vector3.new(0, 18, 0), navRayParams)
+        if not upHit then
+            local steer = (Vector3.new(0, 1.0, 0) + Vector3.new(dir.X, 0, dir.Z) * 0.35).Unit
+            return steer * math.min(maxSpd, 70)
+        end
+        local right = Vector3.new(-dir.Z, 0, dir.X)
+        if right.Magnitude > 0.05 then
+            right = right.Unit
+            if not workspace:Raycast(myPos, right * 14, navRayParams) then
+                return right * math.min(maxSpd, 65)
+            else
+                return -right * math.min(maxSpd, 65)
             end
-            desc.CanCollide = false
         end
     end
+    local spd = math.min(maxSpd, math.max(18, dist * 3.8))
+    return dir * spd
 end
 
 local function getMatchNow()
@@ -1177,14 +1335,15 @@ end
 
 local function computeSkyHoverPosition(enemy, wCfg, myPos)
     local ePos = enemy.torso.Position
-    local gunRange = (wCfg and wCfg.Projectile and wCfg.Projectile.Range) or 220
+    local gunRange = (wCfg and wCfg.Projectile and wCfg.Projectile.Range) or 200
     local projLife = (Simulation and Simulation.ProjectileLifetime) or 2.5
     local maxFlightDist = (wCfg and wCfg.Projectile and wCfg.Projectile.Velocity and wCfg.Projectile.Velocity > 0)
-        and (wCfg.Projectile.Velocity * projLife * 0.72)
+        and (wCfg.Projectile.Velocity * projLife * 0.68)
         or 9999
-    local effRange = math.clamp(math.min(gunRange * 0.78, cfg.killRange * 0.90, maxFlightDist), 32, 320)
+    -- Keep distance around 65-75% of effective gun range, shallow elevation so shots hit LowerTorso cleanly (0% Headshot)
+    local effRange = math.clamp(math.min(gunRange * 0.72, cfg.killRange * 0.88, maxFlightDist), 36, 260)
 
-    local desiredHeight = math.clamp(math.min(cfg.autoFlyHeight, effRange * 0.72), 26, effRange - 8)
+    local desiredHeight = math.clamp(math.min(cfg.autoFlyHeight, effRange * 0.36), 14, 52)
     local horiz = math.sqrt(math.max(0, effRange * effRange - desiredHeight * desiredHeight))
 
     local rayP = RaycastParams.new()
@@ -1193,14 +1352,13 @@ local function computeSkyHoverPosition(enemy, wCfg, myPos)
     rayP.RespectCanCollide = true
     rayP.FilterDescendantsInstances = buildIgnoreList()
 
-    -- Test clear-LOS orbit angles high in the sky at effRange from enemy
     local scales = {
         { h = horiz, y = desiredHeight },
-        { h = horiz * 0.75, y = desiredHeight * 0.65 },
-        { h = effRange * 0.5, y = 16 },
-        { h = 18, y = 10 },
+        { h = horiz * 0.72, y = desiredHeight * 0.85 },
+        { h = math.max(effRange * 0.45, 28), y = 14 },
+        { h = 24, y = 6 },
     }
-    local baseAngle = autoState.orbitSeed + os.clock() * 0.35
+    local baseAngle = autoState.orbitSeed + os.clock() * 0.25
 
     for _, sc in ipairs(scales) do
         for step = 0, 7 do
@@ -1210,22 +1368,22 @@ local function computeSkyHoverPosition(enemy, wCfg, myPos)
                 ePos.Y + sc.y,
                 ePos.Z + math.sin(ang) * sc.h
             )
-            cand = clampToSafeZone(cand, 16)
-            -- Ensure open air around hover point and clear LOS to enemy torso
+            cand = clampToSafeZone(cand, 18)
             local dirToEnemy = ePos - cand
             local distToEnemy = dirToEnemy.Magnitude
-            if distToEnemy <= gunRange * 0.92 and distToEnemy <= cfg.killRange * 0.96 then
-                local losHit = workspace:Raycast(cand + Vector3.new(0, 1.5, 0), ePos - (cand + Vector3.new(0, 1.5, 0)), rayP)
-                if not losHit or isPartOfModel(losHit.Instance, enemy.model) then
+            if distToEnemy <= gunRange * 0.90 and distToEnemy <= cfg.killRange * 0.94 then
+                local shootFrom = cand + Vector3.new(0, 1.4, 0)
+                local losHit = workspace:Raycast(shootFrom, ePos - shootFrom, rayP)
+                if (not losHit or (isPartOfModel(losHit.Instance, enemy.model) and not isPartHeadOrAccessory(losHit.Instance, enemy.model)))
+                    and isArrivalSafeFromHead(ePos, (ePos - shootFrom).Unit, enemy) then
                     return cand
                 end
             end
         end
     end
 
-    -- Fallback: fly directly above enemy at safe height within gun range
-    local fallbackY = ePos.Y + math.min(desiredHeight, effRange * 0.75)
-    return clampToSafeZone(Vector3.new(ePos.X + 20, fallbackY, ePos.Z + 20), 16)
+    local fallbackY = ePos.Y + math.min(desiredHeight, 28)
+    return clampToSafeZone(Vector3.new(ePos.X + math.max(horiz * 0.6, 35), fallbackY, ePos.Z), 18)
 end
 
 local function stepAutoClear(dt)
@@ -1292,10 +1450,12 @@ local function stepAutoClear(dt)
     end
 
     if not hasLandedFlag then
-        local c, cPos = findBestChest(myPos, false)
-        local landTarget = cPos and (cPos + Vector3.new(0, 2.5, 0)) or Vector3.new(myPos.X, getGroundY(myPos.X, myPos.Z, myPos.Y) + 2, myPos.Z)
-        statusInfo.autoMode = "Landing..."
-        autoState.flightTarget = landTarget
+        if autoState.isFlying then
+            restoreCollision()
+        end
+        statusInfo.autoMode = "Skydiving..."
+        autoState.flightTarget = nil
+        return
     else
         -- On map: keep AimKill ON so once armed we clear fast
         if not cfg.aimKill then
@@ -1400,47 +1560,48 @@ local function stepAutoClear(dt)
         end
     end
 
-    -- Apply smooth AC-safe sky flight & hover
+    -- Apply real physics LinearVelocity flight with wall avoidance (no CFrame warp, no noclip)
     local dest = autoState.flightTarget
     if dest then
         autoState.isFlying = true
-        setCharacterNoCollide(ch)
-        local minY = (MapConfig and MapConfig.VoidKillY and (MapConfig.VoidKillY + 40)) or -250
+        local minY = (MapConfig and MapConfig.VoidKillY and (MapConfig.VoidKillY + 45)) or -240
         if dest.Y < minY then
             dest = Vector3.new(dest.X, minY, dest.Z)
         end
 
-        -- When taking off into sky hunt, climb up to sky altitude before cruising across the map
         local flyDest = dest
         local horizDist = Vector3.new(dest.X - myPos.X, 0, dest.Z - myPos.Z).Magnitude
-        if autoState.lootPhaseDone and myPos.Y < dest.Y - 22 and horizDist > 60 then
-            flyDest = Vector3.new(myPos.X + (dest.X - myPos.X) * 0.25, dest.Y, myPos.Z + (dest.Z - myPos.Z) * 0.25)
+        if myPos.Y < dest.Y - 12 and horizDist > 45 then
+            -- Climb above buildings/trees before cruising across the map
+            flyDest = Vector3.new(myPos.X + (dest.X - myPos.X) * 0.35, dest.Y + 8, myPos.Z + (dest.Z - myPos.Z) * 0.35)
         end
 
-        local delta = flyDest - myPos
-        local dist = delta.Magnitude
-        local step = math.min(dist, math.max(cfg.autoFlySpeed, 40) * math.clamp(dt, 0.005, 0.08))
-        local nextPos
-        if dist <= 2.5 then
-            nextPos = flyDest
-        else
-            nextPos = myPos + delta.Unit * step
+        local lv = ensureFlightMover(hrp)
+        if lv then
+            lv.VectorVelocity = computeObstacleFreeVelocity(myPos, flyDest, ch, math.clamp(cfg.autoFlySpeed, 40, 130))
         end
 
-        local lookVec = (autoState.flightLook and (autoState.flightLook - nextPos)) or hrp.CFrame.LookVector
-        local lookXZ = Vector3.new(lookVec.X, 0, lookVec.Z)
-        if lookXZ.Magnitude > 0.05 then
-            hrp.CFrame = CFrame.new(nextPos, nextPos + lookXZ.Unit)
-        else
-            hrp.CFrame = CFrame.new(nextPos) * hrp.CFrame.Rotation
+        -- Gently align character yaw and camera toward hunted enemy so AimIK & muzzle rays face naturally forward
+        if autoState.flightLook then
+            local lookVec = autoState.flightLook - myPos
+            local lookXZ = Vector3.new(lookVec.X, 0, lookVec.Z)
+            if lookXZ.Magnitude > 0.1 then
+                local targetYawCf = CFrame.new(myPos, myPos + lookXZ.Unit)
+                hrp.CFrame = hrp.CFrame:Lerp(targetYawCf, 0.35)
+            end
+            local cam = workspace.CurrentCamera
+            if cam and autoState.lootPhaseDone then
+                local desiredCam = CFrame.lookAt(cam.CFrame.Position, autoState.flightLook)
+                cam.CFrame = cam.CFrame:Lerp(desiredCam, 0.28)
+            end
         end
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        hrp.AssemblyAngularVelocity = Vector3.zero
     end
 end
 
 local lastAimKillTick = 0
 local killFiring = false
+local lastAimKillTargetModel = nil
+local targetSwitchHoldUntil = 0
 
 local function stepAimKill()
     if not cfg.aimKill or killFiring or not isMatchActiveForMe() then
@@ -1494,7 +1655,6 @@ local function stepAimKill()
     local origin = myPos + Vector3.new(0, 1.5, 0)
     local _, maxRange, pen = getWeaponOriginAndStats(Ray.new(origin, Vector3.new(0, 0, -1)))
     if not wCfg.Projectile and not wCfg.Spray and wCfg.Melee then
-        -- Melee weapon: only swing when enemy is within melee reach (or switch to gun if available)
         tryAutoEquipBestGun()
         maxRange = (wCfg.Melee.AttackRadius and wCfg.Melee.AttackRadius * 1.6)
             or (wCfg.Melee.AttackCone and wCfg.Melee.AttackCone.Height * 1.2)
@@ -1508,25 +1668,38 @@ local function stepAimKill()
         return
     end
 
+    local now = os.clock()
+    -- Human-like target switch pause (~0.42s) to prevent instant 360 multi-kill ban flags
+    if lastAimKillTargetModel ~= nil and lastAimKillTargetModel ~= tgt.model then
+        lastAimKillTargetModel = tgt.model
+        targetSwitchHoldUntil = now + 0.42
+        return
+    end
+    lastAimKillTargetModel = tgt.model
+    if now < targetSwitchHoldUntil then
+        return
+    end
+
     statusInfo.targetName = tgt.name
     statusInfo.targetDist = math.floor((tgt.torso.Position - myPos).Magnitude + 0.5)
 
     local interval = (wCfg.General and wCfg.General.AttackInterval) or 0.15
     if CombatConfig and CombatConfig.WeaponEquipDelay and w.EquippedAt then
-        if os.clock() - w.EquippedAt < CombatConfig.WeaponEquipDelay then
+        if now - w.EquippedAt < CombatConfig.WeaponEquipDelay then
             return
         end
     end
-    local safeInterval = math.max(interval * 1.03, 0.06)
-    if os.clock() - lastAimKillTick < safeInterval then
+    -- Match natural human fire cadence (~1.4x interval with light jitter)
+    local safeInterval = math.max(interval * 1.4, 0.16) + (math.random(0, 4) * 0.01)
+    if now - lastAimKillTick < safeInterval then
         return
     end
 
-    lastAimKillTick = os.clock()
+    lastAimKillTick = now
     activeLockedTarget = tgt
     activeOverrideOrigin = useOrig
     activeOverrideDir = dir
-    overrideExpiresAt = os.clock() + math.max(safeInterval + 0.08, 0.18)
+    overrideExpiresAt = now + math.max(safeInterval + 0.1, 0.22)
 
     killFiring = true
     task.spawn(function()
@@ -1996,17 +2169,17 @@ addToggle("Auto Clear Map (Full)", "autoClear", function(on)
     end
 end)
 addToggle("Uu tien It Mau (Low HP)", "prioritizeLowHp")
-addStepper("Auto Fly Speed", "autoFlySpeed", 40, 80, 400, "")
-addStepper("Auto Sky Height", "autoFlyHeight", 15, 35, 200, "m")
+addToggle("Cam Ban Vao Dau (0% HS)", "neverHeadshot")
+addStepper("Auto Fly Speed", "autoFlySpeed", 15, 40, 130, "")
+addStepper("Auto Sky Height", "autoFlyHeight", 6, 18, 65, "m")
 
-addSection("  AIMBOT (Lock: Than / Torso)")
+addSection("  AIMBOT (Lock: LowerTorso)")
 addToggle("Aim Slide (Dan Duoi)", "aimSlide")
 addToggle("Aim Kill (Kill Aura)", "aimKill")
 addToggle("Wall Check (AC Safe)", "wallCheck")
-addToggle("Smart Peek (Nup Goc)", "smartPeek")
 addToggle("Draw FOV Circle", "drawFov")
-addStepper("Aim Slide FOV", "fovRadius", 30, 60, 600, "px")
-addStepper("Aim Kill Range", "killRange", 40, 80, 800, "m")
+addStepper("Aim Slide FOV", "fovRadius", 25, 60, 400, "px")
+addStepper("Aim Kill Range", "killRange", 30, 80, 320, "m")
 
 addSection("  ESP VISUALS")
 addToggle("ESP Mau (Health Bar)", "espHealth")
