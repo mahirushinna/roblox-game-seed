@@ -109,6 +109,9 @@ local State = {
     dirtyBrief = false,
     lastEntityScan = 0,
     isMinimized = false,
+    dumpActive = false,
+    dumpStop = false,
+    dumpGatherLock = false,
     decompiledSet = setmetatable({}, { __mode = "k" }),
     decompiledPaths = {},
     replicatedMobSamples = {},
@@ -337,9 +340,10 @@ end
 local function writeDumpFile(relName, content)
     if not State.dumpDir then return end
     local fullPath = State.dumpDir .. "/" .. relName
-    FileFallbackBuffers[relName] = content
     if FileSystemReady then
         pcall(fn_writefile, fullPath, content)
+    else
+        FileFallbackBuffers[relName] = content
     end
 end
 
@@ -2037,9 +2041,13 @@ local function getFolderGroupKey(fullPath)
     return tostring(segs[1] or "Other")
 end
 
-local function dumpClientScripts(statusCb, isAuto, filterRaw)
+local function dumpClientScripts(statusCb, isAuto, filterRaw, activeCb)
     if not fn_decompile then
         if statusCb then statusCb("No decompile() on this executor") end
+        return
+    end
+    if not isAuto and State.dumpActive then
+        State.dumpStop = true
         return
     end
 
@@ -2055,200 +2063,255 @@ local function dumpClientScripts(statusCb, isAuto, filterRaw)
         end
     end
 
-    -- Serialize only the short gather + reservation phase so overlapping clicks pick disjoint batches
-    while State.dumpGatherLock and not State.unloaded do
-        task.wait(0.05)
-    end
-    if State.unloaded then return end
-    State.dumpGatherLock = true
-
-    local tier1Targets, tier2Targets, otherTargets = {}, {}, {}
-    local folderCounts = {}
-    local seenScr = {}
-    local skippedJunk = 0
-
-    local function matchesFilter(lowFp)
-        for _, term in ipairs(filterTerms) do
-            if string.find(lowFp, term, 1, true) then return true end
-        end
-        return false
+    if not isAuto then
+        State.dumpActive = true
+        State.dumpStop = false
+        if activeCb then pcall(activeCb, true) end
     end
 
-    local function addScr(inst, forcePriority)
-        if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
-            seenScr[inst] = true
-            local fp = safeFullName(inst)
-            if State.decompiledPaths[fp] then return end
-            if isJunkScriptPath(fp, inst.Name) then
-                skippedJunk += 1
-                return
+    local startClock = os.clock()
+    local durationSec = isAuto and 0 or 120
+    local deadline = (durationSec > 0) and (startClock + durationSec) or nil
+    local maxWorkers = isAuto and 4 or 200
+    local waveCap = isAuto and 25 or 2000
+    local totalAttempted = 0
+    local totalSucceeded = 0
+    local totalLeft = 0
+    local waveCount = 0
+
+    local okRun, runErr = pcall(function()
+        while not State.unloaded and not State.dumpStop do
+            if deadline and waveCount > 0 and os.clock() >= deadline then
+                break
             end
-            if #filterTerms > 0 then
-                if matchesFilter(string.lower(fp)) then
-                    table.insert(tier1Targets, inst)
+
+            while State.dumpGatherLock and not State.unloaded do
+                task.wait(0.05)
+            end
+            if State.unloaded or State.dumpStop then break end
+            State.dumpGatherLock = true
+
+            local tier1Targets, tier2Targets, otherTargets = {}, {}, {}
+            local folderCounts = {}
+            local seenScr = {}
+
+            local function matchesFilter(lowFp)
+                for _, term in ipairs(filterTerms) do
+                    if string.find(lowFp, term, 1, true) then return true end
                 end
-                return
+                return false
             end
-            if forcePriority or isPriorityScriptName(inst.Name, fp) then
-                local gKey = getFolderGroupKey(fp)
-                local curCnt = folderCounts[gKey] or 0
-                if curCnt < 4 or forcePriority then
-                    folderCounts[gKey] = curCnt + 1
-                    table.insert(tier1Targets, inst)
-                else
-                    table.insert(tier2Targets, inst)
-                end
-            else
-                table.insert(otherTargets, inst)
-            end
-        end
-    end
 
-    local function gather(root, forcePriority)
-        if not root then return end
-        local idx = 0
-        for _, d in ipairs(root:GetDescendants()) do
-            idx += 1
-            if idx % 600 == 0 then task.wait() end
-            addScr(d, forcePriority)
-        end
-    end
-
-    local targetCap = isAuto and 25 or 200
-    local jobs = {}
-    local totalAvailable = 0
-
-    local okGather, gatherErr = pcall(function()
-        -- Gameplay & ReplicatedStorage-first order so core modules dump before UI/event scripts
-        gather(LocalPlayer.Character, true)
-        gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
-        gather(StarterPack, true)
-        gather(ReplicatedStorage, false)
-        gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
-        gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
-        gather(Lighting, false)
-        gather(ReplicatedFirst, false)
-        if not isAuto and fn_getnilinstances then
-            local okN, nils = pcall(fn_getnilinstances)
-            if okN and type(nils) == "table" then
-                for _, inst in ipairs(nils) do
-                    if typeof(inst) == "Instance" then addScr(inst, true) end
+            local function addScr(inst, forcePriority)
+                if not seenScr[inst] and not State.decompiledSet[inst] and not CORE_SCRIPT_SKIP[inst.Name] and (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) then
+                    seenScr[inst] = true
+                    local fp = safeFullName(inst)
+                    if State.decompiledPaths[fp] then return end
+                    if isJunkScriptPath(fp, inst.Name) then return end
+                    if #filterTerms > 0 then
+                        if matchesFilter(string.lower(fp)) then
+                            table.insert(tier1Targets, inst)
+                        end
+                        return
+                    end
+                    if forcePriority or isPriorityScriptName(inst.Name, fp) then
+                        local gKey = getFolderGroupKey(fp)
+                        local curCnt = folderCounts[gKey] or 0
+                        if curCnt < 4 or forcePriority then
+                            folderCounts[gKey] = curCnt + 1
+                            table.insert(tier1Targets, inst)
+                        else
+                            table.insert(tier2Targets, inst)
+                        end
+                    else
+                        table.insert(otherTargets, inst)
+                    end
                 end
             end
-        end
 
-        local finalTargets = {}
-        for _, inst in ipairs(tier1Targets) do table.insert(finalTargets, inst) end
-        for _, inst in ipairs(tier2Targets) do table.insert(finalTargets, inst) end
-        if #filterTerms == 0 then
-            for _, inst in ipairs(otherTargets) do table.insert(finalTargets, inst) end
-        end
+            local function gather(root, forcePriority)
+                if not root then return end
+                local idx = 0
+                for _, d in ipairs(root:GetDescendants()) do
+                    idx += 1
+                    if idx % 600 == 0 then task.wait() end
+                    addScr(d, forcePriority)
+                end
+            end
 
-        totalAvailable = #finalTargets
-        local maxDump = math.min(totalAvailable, targetCap)
-        for i = 1, maxDump do
-            local scr = finalTargets[i]
-            local fullPath = safeFullName(scr)
-            -- Reserve immediately before unlocking gather so parallel clicks never duplicate work
-            State.decompiledSet[scr] = true
-            State.decompiledPaths[fullPath] = true
-            table.insert(jobs, {
-                scr = scr,
-                fullPath = fullPath,
-                name = tostring(safeCall(function() return scr.Name end) or "Script"),
-                className = tostring(safeCall(function() return scr.ClassName end) or "Script"),
-            })
+            local jobs = {}
+            local totalAvailable = 0
+
+            local okGather, gatherErr = pcall(function()
+                -- Gameplay & ReplicatedStorage-first order so core modules dump before UI/event scripts
+                gather(LocalPlayer.Character, true)
+                gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
+                gather(StarterPack, true)
+                gather(ReplicatedStorage, false)
+                gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
+                gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
+                gather(Lighting, false)
+                gather(ReplicatedFirst, false)
+                if not isAuto and fn_getnilinstances then
+                    local okN, nils = pcall(fn_getnilinstances)
+                    if okN and type(nils) == "table" then
+                        for _, inst in ipairs(nils) do
+                            if typeof(inst) == "Instance" then addScr(inst, true) end
+                        end
+                    end
+                end
+
+                local finalTargets = {}
+                for _, inst in ipairs(tier1Targets) do table.insert(finalTargets, inst) end
+                for _, inst in ipairs(tier2Targets) do table.insert(finalTargets, inst) end
+                if #filterTerms == 0 then
+                    for _, inst in ipairs(otherTargets) do table.insert(finalTargets, inst) end
+                end
+
+                totalAvailable = #finalTargets
+                local maxDump = math.min(totalAvailable, waveCap)
+                for i = 1, maxDump do
+                    local scr = finalTargets[i]
+                    local fullPath = safeFullName(scr)
+                    -- Reserve during wave; unstarted jobs are released if timer/stop triggers early
+                    State.decompiledSet[scr] = true
+                    State.decompiledPaths[fullPath] = true
+                    table.insert(jobs, {
+                        scr = scr,
+                        fullPath = fullPath,
+                        name = tostring(safeCall(function() return scr.Name end) or "Script"),
+                        className = tostring(safeCall(function() return scr.ClassName end) or "Script"),
+                    })
+                end
+            end)
+
+            State.dumpGatherLock = false
+            if not okGather then
+                if statusCb then statusCb("Dump gather err: " .. tostring(gatherErr)) end
+                break
+            end
+
+            local maxDump = #jobs
+            if maxDump == 0 then
+                totalLeft = 0
+                break
+            end
+
+            waveCount += 1
+            State.decompileIndex = State.decompileIndex or {}
+            local workerCount = math.min(maxDump, maxWorkers)
+            local nextIdx = 0
+            local waveCompleted = 0
+            local doneWorkers = 0
+            local lastStatusAt = 0
+
+            if statusCb then
+                statusCb(string.format("200x Dump starting %dw (%d queued)...", workerCount, maxDump))
+            end
+
+            for w = 1, workerCount do
+                task.spawn(function()
+                    while not State.unloaded and not State.dumpStop do
+                        if deadline and os.clock() >= deadline then break end
+                        nextIdx += 1
+                        local idx = nextIdx
+                        local job = jobs[idx]
+                        if not job then break end
+
+                        local t0 = os.clock()
+                        local ok, src = pcall(fn_decompile, job.scr)
+                        local dt = os.clock() - t0
+                        waveCompleted += 1
+                        totalAttempted += 1
+
+                        if ok and type(src) == "string" and #src > 0 then
+                            local safePath = buildScriptFileName(job.fullPath)
+                            local relFile = "decompiled/" .. safePath .. ".lua"
+                            writeDumpFile(relFile, "-- Path: " .. job.fullPath .. "\n" .. src)
+                            table.insert(State.decompileIndex, string.format("%s <- %s (%s)", safePath .. ".lua", job.fullPath, job.className))
+                            extractStaticLogic(job.fullPath, src)
+                            State.stats.decompiled += 1
+                            totalSucceeded += 1
+                            if totalSucceeded % 100 == 0 then
+                                writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
+                                writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
+                            end
+                        end
+
+                        local now = os.clock()
+                        if statusCb and (now - lastStatusAt >= 0.25 or waveCompleted == maxDump) then
+                            lastStatusAt = now
+                            local elapsed = math.floor(now - startClock)
+                            if deadline then
+                                statusCb(string.format("200x %ds/%ds (%dw) | +%d ok (%s)", elapsed, durationSec, workerCount, totalSucceeded, job.name))
+                            else
+                                statusCb(string.format("Auto %d/%d (%dw): %s", waveCompleted, maxDump, workerCount, job.name))
+                            end
+                        end
+
+                        if dt > 0.15 then
+                            task.wait(math.min(0.20, dt * 0.25))
+                        else
+                            task.wait(0.02)
+                        end
+                    end
+                    doneWorkers += 1
+                end)
+                if w % 40 == 0 then
+                    task.wait()
+                end
+            end
+
+            while doneWorkers < workerCount and not State.unloaded do
+                task.wait(0.10)
+            end
+
+            -- Release unstarted jobs if stopped early by 2-min deadline or user click
+            local unstarted = 0
+            for j = nextIdx + 1, maxDump do
+                local job = jobs[j]
+                if job then
+                    State.decompiledSet[job.scr] = nil
+                    State.decompiledPaths[job.fullPath] = nil
+                    unstarted += 1
+                end
+            end
+            totalLeft = math.max(0, (totalAvailable - maxDump) + unstarted)
+
+            if #State.decompileIndex > 0 then
+                writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
+            end
+            writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
+            State.dirtyBrief = true
+
+            if isAuto or totalLeft == 0 or State.dumpStop or (deadline and os.clock() >= deadline) then
+                break
+            end
         end
     end)
 
-    State.dumpGatherLock = false
-    if not okGather then
-        if statusCb then statusCb("Dump gather err: " .. tostring(gatherErr)) end
+    if not isAuto then
+        State.dumpActive = false
+        State.dumpStop = false
+        if activeCb then pcall(activeCb, false) end
+    end
+
+    if not okRun then
+        if statusCb then statusCb("Dump err: " .. tostring(runErr)) end
         return
     end
 
-    local maxDump = #jobs
-    if maxDump == 0 then
-        if statusCb then
+    if statusCb then
+        if waveCount == 0 then
             if #filterTerms > 0 then
                 statusCb("Filter 0 match (cleared/junk)")
             else
                 statusCb(string.format("All dump targets done (%d total)", State.stats.decompiled))
             end
+        else
+            local elapsed = math.floor(os.clock() - startClock)
+            statusCb(string.format("Done %ds | +%d/%d (+%d left) | Logic:%d", elapsed, totalSucceeded, totalAttempted, totalLeft, #State.staticLogicLines))
         end
-        return
-    end
-
-    State.decompileIndex = State.decompileIndex or {}
-    local workerCount = math.min(maxDump, isAuto and 4 or 28)
-    local nextIdx = 0
-    local completed = 0
-    local succeeded = 0
-    local doneWorkers = 0
-    local lastStatusAt = 0
-
-    if statusCb then
-        statusCb(string.format("Parallel Dump 0/%d (%dw)...", maxDump, workerCount))
-    end
-
-    for _ = 1, workerCount do
-        task.spawn(function()
-            while not State.unloaded do
-                nextIdx += 1
-                local idx = nextIdx
-                local job = jobs[idx]
-                if not job then break end
-
-                local t0 = os.clock()
-                local ok, src = pcall(fn_decompile, job.scr)
-                local dt = os.clock() - t0
-                completed += 1
-
-                if ok and type(src) == "string" and #src > 0 then
-                    local safePath = buildScriptFileName(job.fullPath)
-                    local relFile = "decompiled/" .. safePath .. ".lua"
-                    writeDumpFile(relFile, "-- Path: " .. job.fullPath .. "\n" .. src)
-                    table.insert(State.decompileIndex, string.format("%s <- %s (%s)", safePath .. ".lua", job.fullPath, job.className))
-                    extractStaticLogic(job.fullPath, src)
-                    State.stats.decompiled += 1
-                    succeeded += 1
-                    if succeeded % 40 == 0 then
-                        writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
-                        writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
-                    end
-                end
-
-                local now = os.clock()
-                if statusCb and (now - lastStatusAt >= 0.20 or completed == maxDump) then
-                    lastStatusAt = now
-                    statusCb(string.format("Parallel %d/%d (%dw): %s", completed, maxDump, workerCount, job.name))
-                end
-
-                if dt > 0.15 then
-                    task.wait(math.min(0.18, dt * 0.25))
-                elseif idx % 2 == 0 then
-                    task.wait(0.02)
-                else
-                    task.wait()
-                end
-            end
-            doneWorkers += 1
-        end)
-    end
-
-    while doneWorkers < workerCount and not State.unloaded do
-        task.wait(0.15)
-    end
-
-    if #State.decompileIndex > 0 then
-        writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
-    end
-    writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
-    State.dirtyBrief = true
-
-    if statusCb then
-        local left = math.max(0, totalAvailable - maxDump)
-        statusCb(string.format("Dumped +%d/%d (+%d left) | Logic: %d", succeeded, maxDump, left, #State.staticLogicLines))
     end
 end
 
@@ -2420,7 +2483,7 @@ local spyBtn = makeBtn("Spy: Safe (S->C)", 0, 92, 0.5, Color3.fromRGB(39, 130, 8
 local acBypassBtn = makeBtn("AC Bypass (Targeted)", 0.5, 92, 0.5, Color3.fromRGB(165, 55, 60))
 local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
-local decompBtn = makeBtn("Dump 200 Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
+local decompBtn = makeBtn("Dump 200x (2m)", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
 local exportBtn = makeBtn("Export Brief", 0.5, 160, 0.5, Color3.fromRGB(46, 134, 222))
 local ignoreLastBtn = makeBtn("Ignore Last Remote", 0, 194, 0.5, Color3.fromRGB(70, 78, 98))
 local copyBtn = makeBtn("Copy Brief / Path", 0.5, 194, 0.5, Color3.fromRGB(42, 49, 66))
@@ -2588,12 +2651,22 @@ trackConn(gcScanBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConn(decompBtn.MouseButton1Click:Connect(function()
+    if State.dumpActive then
+        State.dumpStop = true
+        customMsg = "Stopping 200x dump..."
+        refreshStatusText()
+        return
+    end
     local filterText = noteBox.Text
     task.spawn(function()
         dumpClientScripts(function(msg)
             customMsg = msg
             refreshStatusText()
-        end, false, filterText)
+        end, false, filterText, function(active)
+            if decompBtn and decompBtn.Parent then
+                decompBtn.Text = active and "Stop Dump (200x)" or "Dump 200x (2m)"
+            end
+        end)
     end)
 end))
 
@@ -2622,6 +2695,7 @@ end))
 local function cleanup()
     if State.unloaded then return end
     State.unloaded = true
+    State.dumpStop = true
     State.spyEnabled = false
     pcall(flushQueues)
 
