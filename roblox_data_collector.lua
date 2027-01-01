@@ -1953,7 +1953,7 @@ local function extractStaticLogic(scriptPath, src)
                     break
                 end
             end
-            if hits >= 20 or #State.staticLogicLines >= 450 then break end
+            if hits >= 20 or #State.staticLogicLines >= 1200 then break end
         end
     end
 end
@@ -2055,6 +2055,13 @@ local function dumpClientScripts(statusCb, isAuto, filterRaw)
         end
     end
 
+    -- Serialize only the short gather + reservation phase so overlapping clicks pick disjoint batches
+    while State.dumpGatherLock and not State.unloaded do
+        task.wait(0.05)
+    end
+    if State.unloaded then return end
+    State.dumpGatherLock = true
+
     local tier1Targets, tier2Targets, otherTargets = {}, {}, {}
     local folderCounts = {}
     local seenScr = {}
@@ -2107,72 +2114,141 @@ local function dumpClientScripts(statusCb, isAuto, filterRaw)
         end
     end
 
-    -- Gameplay & ReplicatedStorage-first order so core modules dump before UI/event scripts
-    gather(LocalPlayer.Character, true)
-    gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
-    gather(StarterPack, true)
-    gather(ReplicatedStorage, false)
-    gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
-    gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
-    gather(Lighting, false)
-    gather(ReplicatedFirst, false)
-    if not isAuto and fn_getnilinstances then
-        local okN, nils = pcall(fn_getnilinstances)
-        if okN and type(nils) == "table" then
-            for _, inst in ipairs(nils) do
-                if typeof(inst) == "Instance" then addScr(inst, true) end
+    local targetCap = isAuto and 25 or 200
+    local jobs = {}
+    local totalAvailable = 0
+
+    local okGather, gatherErr = pcall(function()
+        -- Gameplay & ReplicatedStorage-first order so core modules dump before UI/event scripts
+        gather(LocalPlayer.Character, true)
+        gather(LocalPlayer:FindFirstChildOfClass("Backpack"), true)
+        gather(StarterPack, true)
+        gather(ReplicatedStorage, false)
+        gather(LocalPlayer:FindFirstChild("PlayerScripts"), false)
+        gather(LocalPlayer:FindFirstChildOfClass("PlayerGui"), false)
+        gather(Lighting, false)
+        gather(ReplicatedFirst, false)
+        if not isAuto and fn_getnilinstances then
+            local okN, nils = pcall(fn_getnilinstances)
+            if okN and type(nils) == "table" then
+                for _, inst in ipairs(nils) do
+                    if typeof(inst) == "Instance" then addScr(inst, true) end
+                end
             end
         end
+
+        local finalTargets = {}
+        for _, inst in ipairs(tier1Targets) do table.insert(finalTargets, inst) end
+        for _, inst in ipairs(tier2Targets) do table.insert(finalTargets, inst) end
+        if #filterTerms == 0 then
+            for _, inst in ipairs(otherTargets) do table.insert(finalTargets, inst) end
+        end
+
+        totalAvailable = #finalTargets
+        local maxDump = math.min(totalAvailable, targetCap)
+        for i = 1, maxDump do
+            local scr = finalTargets[i]
+            local fullPath = safeFullName(scr)
+            -- Reserve immediately before unlocking gather so parallel clicks never duplicate work
+            State.decompiledSet[scr] = true
+            State.decompiledPaths[fullPath] = true
+            table.insert(jobs, {
+                scr = scr,
+                fullPath = fullPath,
+                name = tostring(safeCall(function() return scr.Name end) or "Script"),
+                className = tostring(safeCall(function() return scr.ClassName end) or "Script"),
+            })
+        end
+    end)
+
+    State.dumpGatherLock = false
+    if not okGather then
+        if statusCb then statusCb("Dump gather err: " .. tostring(gatherErr)) end
+        return
     end
 
-    local finalTargets = {}
-    for _, inst in ipairs(tier1Targets) do table.insert(finalTargets, inst) end
-    for _, inst in ipairs(tier2Targets) do table.insert(finalTargets, inst) end
-    if #finalTargets == 0 and #filterTerms == 0 then
-        for _, inst in ipairs(otherTargets) do table.insert(finalTargets, inst) end
-    end
-
-    local maxDump = math.min(#finalTargets, (#filterTerms > 0) and 60 or (isAuto and 25 or 45))
-    local baseDelay = isAuto and 0.60 or 0.45
-    State.decompileIndex = State.decompileIndex or {}
-    for i = 1, maxDump do
-        if State.unloaded then break end
-        local scr = finalTargets[i]
-        local fullPath = safeFullName(scr)
-        State.decompiledSet[scr] = true
-        State.decompiledPaths[fullPath] = true
+    local maxDump = #jobs
+    if maxDump == 0 then
         if statusCb then
-            statusCb(string.format("Smart Dump %d/%d: %s", i, maxDump, scr.Name))
+            if #filterTerms > 0 then
+                statusCb("Filter 0 match (cleared/junk)")
+            else
+                statusCb(string.format("All dump targets done (%d total)", State.stats.decompiled))
+            end
         end
-        local t0 = os.clock()
-        local ok, src = pcall(fn_decompile, scr)
-        local dt = os.clock() - t0
-        if ok and type(src) == "string" and #src > 0 then
-            local safePath = buildScriptFileName(fullPath)
-            local relFile = "decompiled/" .. safePath .. ".lua"
-            writeDumpFile(relFile, "-- Path: " .. fullPath .. "\n" .. src)
-            table.insert(State.decompileIndex, string.format("%s <- %s (%s)", safePath .. ".lua", fullPath, scr.ClassName))
-            extractStaticLogic(fullPath, src)
-            State.stats.decompiled += 1
-        end
-        local waitTime = baseDelay
-        if dt > 0.08 then
-            waitTime = math.max(baseDelay, math.min(2.0, dt * 3))
-        end
-        task.wait(waitTime)
+        return
     end
+
+    State.decompileIndex = State.decompileIndex or {}
+    local workerCount = math.min(maxDump, isAuto and 4 or 28)
+    local nextIdx = 0
+    local completed = 0
+    local succeeded = 0
+    local doneWorkers = 0
+    local lastStatusAt = 0
+
+    if statusCb then
+        statusCb(string.format("Parallel Dump 0/%d (%dw)...", maxDump, workerCount))
+    end
+
+    for _ = 1, workerCount do
+        task.spawn(function()
+            while not State.unloaded do
+                nextIdx += 1
+                local idx = nextIdx
+                local job = jobs[idx]
+                if not job then break end
+
+                local t0 = os.clock()
+                local ok, src = pcall(fn_decompile, job.scr)
+                local dt = os.clock() - t0
+                completed += 1
+
+                if ok and type(src) == "string" and #src > 0 then
+                    local safePath = buildScriptFileName(job.fullPath)
+                    local relFile = "decompiled/" .. safePath .. ".lua"
+                    writeDumpFile(relFile, "-- Path: " .. job.fullPath .. "\n" .. src)
+                    table.insert(State.decompileIndex, string.format("%s <- %s (%s)", safePath .. ".lua", job.fullPath, job.className))
+                    extractStaticLogic(job.fullPath, src)
+                    State.stats.decompiled += 1
+                    succeeded += 1
+                    if succeeded % 40 == 0 then
+                        writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
+                        writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
+                    end
+                end
+
+                local now = os.clock()
+                if statusCb and (now - lastStatusAt >= 0.20 or completed == maxDump) then
+                    lastStatusAt = now
+                    statusCb(string.format("Parallel %d/%d (%dw): %s", completed, maxDump, workerCount, job.name))
+                end
+
+                if dt > 0.15 then
+                    task.wait(math.min(0.18, dt * 0.25))
+                elseif idx % 2 == 0 then
+                    task.wait(0.02)
+                else
+                    task.wait()
+                end
+            end
+            doneWorkers += 1
+        end)
+    end
+
+    while doneWorkers < workerCount and not State.unloaded do
+        task.wait(0.15)
+    end
+
     if #State.decompileIndex > 0 then
         writeDumpFile("decompiled/_index.txt", table.concat(State.decompileIndex, "\n"))
     end
     writeDumpFile("06_static_logic.txt", table.concat(State.staticLogicLines, "\n"))
     State.dirtyBrief = true
+
     if statusCb then
-        local left = (#finalTargets - maxDump) + ((#tier1Targets > 0 or #tier2Targets > 0) and #otherTargets or 0)
-        if #filterTerms > 0 and maxDump == 0 then
-            statusCb("Filter 0 match (cleared/junk)")
-        else
-            statusCb(string.format("Dumped %d (+%d left) | Logic: %d", State.stats.decompiled, math.max(0, left), #State.staticLogicLines))
-        end
+        local left = math.max(0, totalAvailable - maxDump)
+        statusCb(string.format("Dumped +%d/%d (+%d left) | Logic: %d", succeeded, maxDump, left, #State.staticLogicLines))
     end
 end
 
@@ -2344,7 +2420,7 @@ local spyBtn = makeBtn("Spy: Safe (S->C)", 0, 92, 0.5, Color3.fromRGB(39, 130, 8
 local acBypassBtn = makeBtn("AC Bypass (Targeted)", 0.5, 92, 0.5, Color3.fromRGB(165, 55, 60))
 local resnapBtn = makeBtn("Re-Snap World/NPC", 0, 126, 0.5, Color3.fromRGB(55, 65, 88))
 local gcScanBtn = makeBtn("Deep GC Scan", 0.5, 126, 0.5, Color3.fromRGB(55, 65, 88))
-local decompBtn = makeBtn("Dump Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
+local decompBtn = makeBtn("Dump 200 Scripts", 0, 160, 0.5, Color3.fromRGB(85, 70, 130))
 local exportBtn = makeBtn("Export Brief", 0.5, 160, 0.5, Color3.fromRGB(46, 134, 222))
 local ignoreLastBtn = makeBtn("Ignore Last Remote", 0, 194, 0.5, Color3.fromRGB(70, 78, 98))
 local copyBtn = makeBtn("Copy Brief / Path", 0.5, 194, 0.5, Color3.fromRGB(42, 49, 66))
