@@ -1,11 +1,11 @@
 --[[
-    monica | SBO:R Safe Hub v3.2
+    monica | SBO:R Safe Hub v3.4
     - Surgical Adonis Anti-Cheat Bypass (no __namecall hook, no VirtualUser/VirtualInputManager)
     - Auto Floor Check (Tang 1: 4733293382 | Tang 2: 4734865416 + GameLoader/LastFloor)
     - Auto Farm Straight-Line Boss Route + Integrated 150m Mob Gather + Underground 3.5-20m
-    - Tang 2 Auto Farm: di toi khu Boss nhung uu tien farm quai XA Boss nhat + Ne Skill Boss (+3-4m)
+    - Tang 2 Auto Farm: di toi khu Boss nhung uu tien farm quai XA Boss nhat + Ne Skill Boss (+3-4m) + Bo Bai
     - Safe Auto Skill (KeyF lock-free 4-layer trigger) + Full Combat Diagnostic (sbor_combat_debug.txt)
-    - Safe Move Speed assist + Floor-Aware Boss Scanner, Shop/Cole's Cuts Tele, Waypoints, ESP, Fly & Noclip
+    - Safe Move Speed assist, Anti-[Lag]/[Distance] Fly Cap, Potato Graphics (Xam Be Tong) & Battery Saver
 ]]
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -22,6 +22,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -59,8 +60,16 @@ local fn_decompile = ex("decompile")
 local fn_writefile = ex("writefile")
 local fn_makefolder = ex("makefolder")
 local fn_isfolder = ex("isfolder")
+local fn_setfpscap = ex("setfpscap") or ex("set_fps_cap") or ex("fpscap")
 local MY_ENV = getfenv(1)
 
+local FPS_CAP_PRESETS = {
+    { label = "Mac dinh",         cap = 0 },
+    { label = "30 FPS (Pin Nhat)", cap = 30 },
+    { label = "45 FPS (Muot+Pin)", cap = 45 },
+    { label = "60 FPS (Muot)",     cap = 60 },
+    { label = "15 FPS (Treo AFK)", cap = 15 },
+}
 local FLY_SPEED_PRESETS = { 30, 38, 48, 60, 85 }
 local MOVE_SPEED_PRESETS = {
     { label = "1.0x (Off)", extra = 0 },
@@ -163,6 +172,14 @@ local Config = {
     autoBoss = false,
     bossMinLevel = 5,
     autoRoamBossPad = true,
+
+    -- Graphics / Fix Lag / Battery Saver
+    potatoMode = false,
+    hideFoliage = true,
+    hidePlayers = false,
+    muteAudio = false,
+    afkNo3D = false,
+    fpsCapIdx = 1,
 }
 
 local State = {
@@ -274,6 +291,19 @@ local State = {
     combatLogs = {},
     combatDumped = false,
     combatDumping = false,
+    gfxApplied = false,
+    gfxEpoch = 0,
+    gfxProcessed = 0,
+    gfxOrig = nil,
+    gfxQueue = {},
+    gfxQueueHead = 1,
+    gfxConn = nil,
+    gfxLightConn = nil,
+    gfxCamConn = nil,
+    gfxLastEnforce = 0,
+    gfxLastSweep = 0,
+    gfxStatusSub = nil,
+    uiSg = nil,
     uiRefreshers = {},
     toastFn = nil,
 }
@@ -801,6 +831,614 @@ local function surfaceAboveGround(char, root, instant)
         State.surfacingTargetY = targetY
     end
     State.wasSubmerged = false
+end
+
+-- =========================================================================
+-- 3B. POTATO GRAPHICS (XAM BE TONG) & ANDROID BATTERY SAVER
+-- =========================================================================
+local POTATO_GROUND_COL  = Color3.fromRGB(164, 164, 168)
+local POTATO_WALL_COL    = Color3.fromRGB(134, 134, 138)
+local POTATO_MOB_COL     = Color3.fromRGB(110, 110, 116)
+local POTATO_TERRAIN_COL = Color3.fromRGB(154, 154, 158)
+local POTATO_FOG_COL     = Color3.fromRGB(168, 168, 172)
+
+local TERRAIN_MAT_NAMES = {
+    "Grass", "LeafyGrass", "Ground", "Mud", "Sand", "Rock", "Slate",
+    "Concrete", "Brick", "Cobblestone", "Snow", "Ice", "Glacier",
+    "Sandstone", "Limestone", "Basalt", "CrackedLava", "Salt",
+    "Pavement", "WoodPlanks", "Asphalt",
+}
+
+local function applyFpsCap(resetDefault)
+    if not fn_setfpscap then return false end
+    local preset = FPS_CAP_PRESETS[Config.fpsCapIdx] or FPS_CAP_PRESETS[1]
+    local targetCap = resetDefault and 0 or (preset.cap or 0)
+    pcall(fn_setfpscap, targetCap)
+    return true
+end
+
+local function apply3DRenderState(forceOn)
+    local enabled = (forceOn == true) or (not Config.afkNo3D) or State.unloaded
+    pcall(function() RunService:Set3dRenderingEnabled(enabled) end)
+end
+
+local function applyAudioMute(muted)
+    if not State.gfxOrig then State.gfxOrig = {} end
+    pcall(function()
+        local gs = UserSettings():GetService("UserGameSettings")
+        if gs then
+            if muted then
+                if State.gfxOrig.masterVol == nil then
+                    State.gfxOrig.masterVol = gs.MasterVolume
+                end
+                gs.MasterVolume = 0
+            elseif State.gfxOrig.masterVol ~= nil then
+                gs.MasterVolume = State.gfxOrig.masterVol
+            end
+        end
+    end)
+    pcall(function()
+        local ss = game:GetService("SoundService")
+        if ss then
+            for _, s in ipairs(ss:GetDescendants()) do
+                if s:IsA("Sound") then
+                    if muted then
+                        if s:GetAttribute("MonicaOrigVol") == nil then
+                            s:SetAttribute("MonicaOrigVol", s.Volume)
+                        end
+                        s.Volume = 0
+                    else
+                        local ov = s:GetAttribute("MonicaOrigVol")
+                        if ov ~= nil then s.Volume = ov end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function isPotatoDangerPart(inst)
+    if not inst or not inst.Parent then return false end
+    local ok, has = pcall(function() return CollectionService:HasTag(inst, "SBODanger") end)
+    return ok and has == true
+end
+
+local function isFoliageClutter(inst)
+    if not inst or not inst:IsA("BasePart") or inst.CanCollide then return false end
+    local okTag, hasWind = pcall(function() return CollectionService:HasTag(inst, "WindShake") end)
+    if okTag and hasWind then return true end
+    local nm = string.lower(inst.Name)
+    for _, kw in ipairs({
+        "leaf", "leaves", "grass", "bush", "fern", "flower", "vine",
+        "petal", "snow", "cloud", "fish", "moss", "shrub", "twig", "weed",
+    }) do
+        if string.find(nm, kw, 1, true) then return true end
+    end
+    local p = inst.Parent
+    local depth = 0
+    while p and p ~= workspace and depth < 5 do
+        local pn = string.lower(p.Name)
+        if string.find(pn, "decoration", 1, true) or string.find(pn, "nature", 1, true) or string.find(pn, "foliage", 1, true) or string.find(pn, "river", 1, true) then
+            return true
+        end
+        p = p.Parent
+        depth = depth + 1
+    end
+    return false
+end
+
+local function buildPotatoCtx()
+    local cam = workspace.CurrentCamera
+    return {
+        lpChar = LocalPlayer.Character,
+        hbGuis = cam and cam:FindFirstChild("HBGuis"),
+        mobsFolder = workspace:FindFirstChild("Mobs"),
+        matsFolder = workspace:FindFirstChild("Materials"),
+        wpsFolder = workspace:FindFirstChild("Waypoints"),
+        interFolder = workspace:FindFirstChild("Interactions"),
+        qgFolder = workspace:FindFirstChild("QuestGivers"),
+        npcFolder = workspace:FindFirstChild("NPCSpawns"),
+        tpPads = workspace:FindFirstChild("TeleportPads"),
+    }
+end
+
+local function processPotatoObj(inst, ctx)
+    if not inst or not inst.Parent then return false end
+    local nm = inst.Name
+    if nm == "MonicaMobEsp" or nm == "MonicaMatEsp" or nm == "MonicaMobHL" then
+        return false
+    end
+    if ctx.hbGuis and (inst == ctx.hbGuis or inst:IsDescendantOf(ctx.hbGuis)) then
+        return false
+    end
+    if State.uiSg and (inst == State.uiSg or inst:IsDescendantOf(State.uiSg)) then
+        return false
+    end
+
+    -- Post-processing & Atmosphere / Clouds (Lighting & Camera)
+    if inst:IsA("BloomEffect") or inst:IsA("BlurEffect") or inst:IsA("ColorCorrectionEffect")
+        or inst:IsA("DepthOfFieldEffect") or inst:IsA("SunRaysEffect")
+        or inst:IsA("Atmosphere") or inst:IsA("Clouds") then
+        inst.Enabled = false
+        return true
+    elseif inst:IsA("Sky") then
+        pcall(function()
+            inst.CelestialBodiesShown = false
+            inst.StarCount = 0
+        end)
+        return true
+    end
+
+    -- Heavy Effects & Dynamic Lights (keep instances intact so Boss watchers still fire)
+    if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+        or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") then
+        inst.Enabled = false
+        return true
+    elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+        inst.Enabled = false
+        pcall(function() inst.Shadows = false end)
+        return true
+    elseif inst:IsA("Highlight") then
+        inst.Enabled = false
+        return true
+    elseif inst:IsA("Explosion") then
+        pcall(function() inst.Visible = false end)
+        return true
+    end
+
+    local inOwnChar = ctx.lpChar and inst:IsDescendantOf(ctx.lpChar)
+    local inKeepVisual = (ctx.matsFolder and inst:IsDescendantOf(ctx.matsFolder))
+        or (ctx.wpsFolder and inst:IsDescendantOf(ctx.wpsFolder))
+        or (ctx.interFolder and inst:IsDescendantOf(ctx.interFolder))
+        or (ctx.qgFolder and inst:IsDescendantOf(ctx.qgFolder))
+        or (ctx.npcFolder and inst:IsDescendantOf(ctx.npcFolder))
+        or (ctx.tpPads and inst:IsDescendantOf(ctx.tpPads))
+
+    if inst:IsA("SurfaceAppearance") then
+        if not inOwnChar and not inKeepVisual then
+            pcall(function() inst:Destroy() end)
+            return true
+        end
+        return false
+    elseif inst:IsA("Decal") or inst:IsA("Texture") then
+        if not inOwnChar and not inKeepVisual and not isPotatoDangerPart(inst.Parent) then
+            inst.Transparency = 1
+            return true
+        end
+        return false
+    elseif inst:IsA("SpecialMesh") then
+        if not inOwnChar and not inKeepVisual then
+            pcall(function() inst.TextureId = "" end)
+            return true
+        end
+        return false
+    end
+
+    if not inst:IsA("BasePart") or inst:IsA("Terrain") then
+        return false
+    end
+    if isPotatoDangerPart(inst) then
+        inst.CastShadow = false
+        return true
+    end
+
+    inst.CastShadow = false
+    inst.Reflectance = 0
+
+    if inOwnChar then
+        if inst.Transparency < 0.95 then
+            inst.Material = Enum.Material.SmoothPlastic
+        end
+        return true
+    end
+
+    -- Other player hiding / low-shader handling
+    local topModel = inst:FindFirstAncestorOfClass("Model")
+    local otherPlr = topModel and Players:GetPlayerFromCharacter(topModel)
+    if otherPlr and otherPlr ~= LocalPlayer then
+        if Config.hidePlayers then
+            inst.Transparency = 1
+        elseif inst.Transparency < 0.95 then
+            inst.Material = Enum.Material.SmoothPlastic
+        end
+        return true
+    end
+
+    if inKeepVisual then
+        if inst.Transparency < 0.95 then
+            inst.Material = Enum.Material.SmoothPlastic
+        end
+        return true
+    end
+
+    if inst.Transparency >= 0.95 then
+        return true
+    end
+
+    local inMobs = ctx.mobsFolder and inst:IsDescendantOf(ctx.mobsFolder)
+    if not inMobs and Config.hideFoliage and isFoliageClutter(inst) then
+        inst.Transparency = 1
+        return true
+    end
+
+    inst.Material = Enum.Material.SmoothPlastic
+    if inst:IsA("UnionOperation") then
+        pcall(function() inst.UsePartColor = true end)
+    elseif inst:IsA("MeshPart") then
+        pcall(function() inst.TextureID = "" end)
+    end
+
+    if inMobs then
+        inst.Color = POTATO_MOB_COL
+    else
+        local sz = inst.Size
+        local isFlatGround = (sz.Y <= 14) and (sz.X >= 18 or sz.Z >= 18)
+        inst.Color = isFlatGround and POTATO_GROUND_COL or POTATO_WALL_COL
+    end
+    return true
+end
+
+local function enforcePotatoLighting()
+    if not Config.potatoMode then return end
+    if Lighting.GlobalShadows ~= false then Lighting.GlobalShadows = false end
+    if Lighting.Brightness ~= 1.6 then Lighting.Brightness = 1.6 end
+    if Lighting.FogStart ~= 320 then Lighting.FogStart = 320 end
+    if Lighting.FogEnd ~= 1350 then Lighting.FogEnd = 1350 end
+    if Lighting.FogColor ~= POTATO_FOG_COL then Lighting.FogColor = POTATO_FOG_COL end
+    if Lighting.OutdoorAmbient ~= POTATO_GROUND_COL then Lighting.OutdoorAmbient = POTATO_GROUND_COL end
+    if Lighting.Ambient ~= Color3.fromRGB(145, 145, 148) then
+        Lighting.Ambient = Color3.fromRGB(145, 145, 148)
+    end
+    pcall(function()
+        Lighting.EnvironmentDiffuseScale = 0
+        Lighting.EnvironmentSpecularScale = 0
+        Lighting.ShadowSoftness = 0
+    end)
+    if fn_sethiddenproperty then
+        pcall(fn_sethiddenproperty, Lighting, "Technology", Enum.Technology.Voxel)
+    end
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    local terr = workspace.Terrain
+    if terr then
+        pcall(function()
+            terr.WaterWaveSize = 0
+            terr.WaterWaveSpeed = 0
+            terr.WaterReflectance = 0
+            terr.WaterTransparency = 1
+        end)
+        if fn_sethiddenproperty then
+            pcall(fn_sethiddenproperty, terr, "Decoration", false)
+        end
+    end
+end
+
+local function captureOrigGfx()
+    if State.gfxOrig and State.gfxOrig.captured then return end
+    local orig = State.gfxOrig or {}
+    orig.captured = true
+    orig.globalShadows = Lighting.GlobalShadows
+    orig.brightness = Lighting.Brightness
+    orig.fogStart = Lighting.FogStart
+    orig.fogEnd = Lighting.FogEnd
+    orig.fogColor = Lighting.FogColor
+    orig.outdoorAmbient = Lighting.OutdoorAmbient
+    orig.ambient = Lighting.Ambient
+    pcall(function()
+        orig.envDiff = Lighting.EnvironmentDiffuseScale
+        orig.envSpec = Lighting.EnvironmentSpecularScale
+        orig.shadowSoft = Lighting.ShadowSoftness
+    end)
+    pcall(function() orig.quality = settings().Rendering.QualityLevel end)
+    pcall(function()
+        local ugs = UserSettings():GetService("UserGameSettings")
+        orig.savedQuality = ugs.SavedQualityLevel
+    end)
+
+    orig.lightStates = {}
+    for _, ch in ipairs(Lighting:GetChildren()) do
+        if ch:IsA("PostEffect") or ch:IsA("Atmosphere") then
+            orig.lightStates[ch] = ch.Enabled
+        end
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        for _, ch in ipairs(cam:GetChildren()) do
+            if ch:IsA("PostEffect") then
+                orig.lightStates[ch] = ch.Enabled
+            end
+        end
+    end
+
+    local terr = workspace.Terrain
+    if terr then
+        orig.waterWaveSize = terr.WaterWaveSize
+        orig.waterWaveSpeed = terr.WaterWaveSpeed
+        orig.waterReflectance = terr.WaterReflectance
+        orig.waterTransparency = terr.WaterTransparency
+        local clouds = terr:FindFirstChildOfClass("Clouds")
+        if clouds then orig.cloudsEnabled = clouds.Enabled end
+        orig.terrainColors = {}
+        for _, mName in ipairs(TERRAIN_MAT_NAMES) do
+            pcall(function()
+                local mat = Enum.Material[mName]
+                if mat then
+                    orig.terrainColors[mName] = terr:GetMaterialColor(mat)
+                end
+            end)
+        end
+    end
+
+    local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+    local wc = ps and ps:FindFirstChild("WindController")
+    if wc and wc:IsA("LocalScript") then
+        orig.windDisabled = wc.Disabled
+    end
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        orig.guiStates = {}
+        for _, gName in ipairs({ "SBOVignette", "SAOWorldFX" }) do
+            local sg = pg:FindFirstChild(gName)
+            if sg and sg:IsA("ScreenGui") then
+                orig.guiStates[sg] = sg.Enabled
+            end
+        end
+    end
+
+    State.gfxOrig = orig
+end
+
+local function enqueuePotatoItem(obj)
+    if not Config.potatoMode or not obj then return end
+    table.insert(State.gfxQueue, obj)
+end
+
+local function runPotatoWorldSweep(showToast)
+    State.gfxEpoch = State.gfxEpoch + 1
+    local myEpoch = State.gfxEpoch
+    State.gfxQueue = {}
+    State.gfxQueueHead = 1
+    State.gfxLastSweep = os.clock()
+    task.spawn(function()
+        local ctx = buildPotatoCtx()
+        local count = 0
+        local list = workspace:GetDescendants()
+        for i = 1, #list do
+            if State.unloaded or not Config.potatoMode or State.gfxEpoch ~= myEpoch then return end
+            if processPotatoObj(list[i], ctx) then
+                count = count + 1
+                State.gfxProcessed = State.gfxProcessed + 1
+            end
+            if i % 350 == 0 then
+                task.wait()
+                ctx = buildPotatoCtx()
+            end
+        end
+        if showToast and Config.potatoMode and not State.unloaded then
+            notify("Do Hoa", string.format("Xam Be Tong OK (%d doi tuong toi uu).", count), 2.5)
+        end
+    end)
+end
+
+local function stepPotatoLoop()
+    if not Config.potatoMode or State.unloaded then return end
+    local now = os.clock()
+    if now - State.gfxLastEnforce >= 1.0 then
+        State.gfxLastEnforce = now
+        enforcePotatoLighting()
+    end
+    local q = State.gfxQueue
+    local head = State.gfxQueueHead
+    local len = #q
+    if head <= len then
+        local ctx = buildPotatoCtx()
+        local limit = math.min(len, head + 79)
+        for i = head, limit do
+            if processPotatoObj(q[i], ctx) then
+                State.gfxProcessed = State.gfxProcessed + 1
+            end
+            q[i] = nil
+        end
+        if limit >= len then
+            State.gfxQueue = {}
+            State.gfxQueueHead = 1
+        else
+            State.gfxQueueHead = limit + 1
+        end
+    end
+end
+
+local function applyPotatoMode()
+    captureOrigGfx()
+    State.gfxApplied = true
+    State.gfxProcessed = 0
+    State.gfxLastEnforce = 0
+
+    if Config.fpsCapIdx == 1 and fn_setfpscap then
+        Config.fpsCapIdx = 3 -- Default smooth + battery saver: 45 FPS
+    end
+    applyFpsCap(false)
+    enforcePotatoLighting()
+
+    pcall(function()
+        settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+        settings().Rendering.EditQualityLevel = Enum.QualityLevel.Level01
+    end)
+    pcall(function()
+        UserSettings():GetService("UserGameSettings").SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+    end)
+
+    for _, ch in ipairs(Lighting:GetChildren()) do
+        if ch:IsA("PostEffect") or ch:IsA("Atmosphere") then
+            ch.Enabled = false
+        elseif ch:IsA("Sky") then
+            pcall(function()
+                ch.CelestialBodiesShown = false
+                ch.StarCount = 0
+            end)
+        end
+    end
+
+    local cam = workspace.CurrentCamera
+    if cam then
+        for _, ch in ipairs(cam:GetChildren()) do
+            if ch:IsA("PostEffect") then ch.Enabled = false end
+        end
+        if not State.gfxCamConn then
+            State.gfxCamConn = trackConn(cam.ChildAdded:Connect(function(ch)
+                if Config.potatoMode and not State.unloaded and ch:IsA("PostEffect") then
+                    ch.Enabled = false
+                end
+            end))
+        end
+    end
+
+    local terr = workspace.Terrain
+    if terr then
+        local clouds = terr:FindFirstChildOfClass("Clouds")
+        if clouds then clouds.Enabled = false end
+        for _, mName in ipairs(TERRAIN_MAT_NAMES) do
+            pcall(function()
+                local mat = Enum.Material[mName]
+                if mat then terr:SetMaterialColor(mat, POTATO_TERRAIN_COL) end
+            end)
+        end
+    end
+
+    local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+    local wc = ps and ps:FindFirstChild("WindController")
+    if wc and wc:IsA("LocalScript") then
+        pcall(function() wc.Disabled = true end)
+    end
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        for _, gName in ipairs({ "SBOVignette", "SAOWorldFX" }) do
+            local sg = pg:FindFirstChild(gName)
+            if sg and sg:IsA("ScreenGui") then sg.Enabled = false end
+        end
+    end
+
+    if not State.gfxConn then
+        State.gfxConn = trackConn(workspace.DescendantAdded:Connect(enqueuePotatoItem))
+    end
+    if not State.gfxLightConn then
+        State.gfxLightConn = trackConn(Lighting.ChildAdded:Connect(function(ch)
+            if not Config.potatoMode or State.unloaded then return end
+            if ch:IsA("PostEffect") or ch:IsA("Atmosphere") then
+                ch.Enabled = false
+            elseif ch:IsA("Sky") then
+                pcall(function() ch.CelestialBodiesShown = false; ch.StarCount = 0 end)
+            end
+        end))
+    end
+
+    runPotatoWorldSweep(true)
+end
+
+local function disablePotatoMode(silent)
+    State.gfxEpoch = State.gfxEpoch + 1
+    State.gfxQueue = {}
+    State.gfxQueueHead = 1
+    State.gfxApplied = false
+    if State.gfxConn then pcall(function() State.gfxConn:Disconnect() end) State.gfxConn = nil end
+    if State.gfxLightConn then pcall(function() State.gfxLightConn:Disconnect() end) State.gfxLightConn = nil end
+    if State.gfxCamConn then pcall(function() State.gfxCamConn:Disconnect() end) State.gfxCamConn = nil end
+
+    local orig = State.gfxOrig
+    if orig and orig.captured then
+        pcall(function()
+            Lighting.GlobalShadows = orig.globalShadows
+            Lighting.Brightness = orig.brightness
+            Lighting.FogStart = orig.fogStart
+            Lighting.FogEnd = orig.fogEnd
+            Lighting.FogColor = orig.fogColor
+            Lighting.OutdoorAmbient = orig.outdoorAmbient
+            Lighting.Ambient = orig.ambient
+            if orig.envDiff ~= nil then Lighting.EnvironmentDiffuseScale = orig.envDiff end
+            if orig.envSpec ~= nil then Lighting.EnvironmentSpecularScale = orig.envSpec end
+            if orig.shadowSoft ~= nil then Lighting.ShadowSoftness = orig.shadowSoft end
+        end)
+        if orig.quality then
+            pcall(function() settings().Rendering.QualityLevel = orig.quality end)
+        end
+        if orig.savedQuality then
+            pcall(function() UserSettings():GetService("UserGameSettings").SavedQualityLevel = orig.savedQuality end)
+        end
+        if orig.lightStates then
+            for inst, en in pairs(orig.lightStates) do
+                if inst and inst.Parent then pcall(function() inst.Enabled = en end) end
+            end
+        end
+        local terr = workspace.Terrain
+        if terr then
+            pcall(function()
+                terr.WaterWaveSize = orig.waterWaveSize or 0.15
+                terr.WaterWaveSpeed = orig.waterWaveSpeed or 10
+                terr.WaterReflectance = orig.waterReflectance or 1
+                terr.WaterTransparency = orig.waterTransparency or 0.3
+            end)
+            if fn_sethiddenproperty then
+                pcall(fn_sethiddenproperty, terr, "Decoration", true)
+            end
+            local clouds = terr:FindFirstChildOfClass("Clouds")
+            if clouds and orig.cloudsEnabled ~= nil then clouds.Enabled = orig.cloudsEnabled end
+            if orig.terrainColors then
+                for mName, col in pairs(orig.terrainColors) do
+                    pcall(function()
+                        local mat = Enum.Material[mName]
+                        if mat then terr:SetMaterialColor(mat, col) end
+                    end)
+                end
+            end
+        end
+        local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+        local wc = ps and ps:FindFirstChild("WindController")
+        if wc and wc:IsA("LocalScript") and orig.windDisabled ~= nil then
+            pcall(function() wc.Disabled = orig.windDisabled end)
+        end
+        if orig.guiStates then
+            for sg, en in pairs(orig.guiStates) do
+                if sg and sg.Parent then sg.Enabled = en end
+            end
+        end
+    end
+
+    if Config.fpsCapIdx == 3 and not silent then
+        Config.fpsCapIdx = 1
+        applyFpsCap(true)
+    end
+    if not silent then
+        notify("Do Hoa", "Da khoi phuc Anh sang / Quality / FPS.", 2.6)
+    end
+end
+
+local function refreshOtherPlayersVisibility()
+    local ctx = buildPotatoCtx()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            for _, d in ipairs(plr.Character:GetDescendants()) do
+                if Config.hidePlayers then
+                    if d:IsA("BasePart") then
+                        d.Transparency = 1
+                        d.CastShadow = false
+                    elseif d:IsA("Decal") or d:IsA("Texture") then
+                        d.Transparency = 1
+                    elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("BillboardGui") then
+                        d.Enabled = false
+                    end
+                elseif Config.potatoMode then
+                    processPotatoObj(d, ctx)
+                elseif d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+                    d.Transparency = 0
+                elseif d:IsA("Decal") or d:IsA("BillboardGui") then
+                    if d:IsA("BillboardGui") then d.Enabled = true else d.Transparency = 0 end
+                end
+            end
+        end
+    end
 end
 
 -- =========================================================================
@@ -3730,6 +4368,7 @@ sg.ResetOnSpawn = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.DisplayOrder = 999
 sg.Parent = guiRoot
+State.uiSg = sg
 
 local C = {
     bgMain     = Color3.fromRGB(20, 22, 30),
@@ -3958,14 +4597,14 @@ sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
 sidebar.Parent = mainFrame
 
 local sidePad = Instance.new("UIPadding")
-sidePad.PaddingTop = UDim.new(0, 8)
+sidePad.PaddingTop = UDim.new(0, 5)
 sidePad.PaddingLeft = UDim.new(0, 8)
 sidePad.PaddingRight = UDim.new(0, 8)
-sidePad.PaddingBottom = UDim.new(0, 8)
+sidePad.PaddingBottom = UDim.new(0, 5)
 sidePad.Parent = sidebar
 
 local sideLayout = Instance.new("UIListLayout")
-sideLayout.Padding = UDim.new(0, 5)
+sideLayout.Padding = UDim.new(0, 3)
 sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
 sideLayout.Parent = sidebar
 
@@ -4195,7 +4834,7 @@ end
 
 local function createTab(name, glyph, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 29)
+    btn.Size = UDim2.new(1, 0, 0, 25)
     btn.BackgroundColor3 = C.bgCard
     btn.BackgroundTransparency = 1
     btn.Text = ""
@@ -4438,6 +5077,7 @@ local pBoss = createTab("Boss", "!", 3)
 local pShop = createTab("Shop", "$", 4)
 local pMove = createTab("Move", ">", 5)
 local pEsp  = createTab("ESP",  "#", 6)
+local pGfx  = createTab("Do Hoa", "%", 7)
 
 -- Auto-rescan shops whenever opening the Shop tab so newly streamed town merchants appear
 trackConn(TabButtons["Shop"].btn.MouseButton1Click:Connect(function()
@@ -4925,6 +5565,71 @@ addToggleCard(pEsp, "ESP Quang / Material", "Hien vi tri khoang san & nguyen lie
         refreshMaterialEsp()
     end, 4)
 
+-- ---- TAB: DO HOA (FIX LAG & TIET KIEM PIN) ----
+local _, _, gfxStatusSub = makeCardBase(pGfx, "Fix Lag & Tiet Kiem Pin", "Tat | Mac dinh (bat de keo do hoa thap nhat)", 46, 1)
+State.gfxStatusSub = gfxStatusSub
+
+addToggleCard(pGfx, "Giam Do Hoa (Xam Be Tong)", "Keo Quality Level01, xoa mau -> xam be tong, tat bong/FX",
+    function() return Config.potatoMode end,
+    function(v)
+        Config.potatoMode = v
+        if v then
+            applyPotatoMode()
+        else
+            disablePotatoMode(false)
+        end
+    end, 2)
+
+addCycleCard(pGfx, "Gioi Han FPS (Pin & Muot)", "45 FPS muot & mat may | 30/15 FPS tiet kiem pin toi da",
+    function()
+        if not fn_setfpscap then return "Khong ho tro" end
+        return (FPS_CAP_PRESETS[Config.fpsCapIdx] or FPS_CAP_PRESETS[1]).label
+    end,
+    function()
+        Config.fpsCapIdx = (Config.fpsCapIdx % #FPS_CAP_PRESETS) + 1
+        if not applyFpsCap(false) then
+            notify("FPS Cap", "Executor khong ho tro setfpscap.", 2.2)
+        end
+    end, 3)
+
+addToggleCard(pGfx, "An Cay Co & Trang Tri Map", "An la cay, co, bui ram (khong va cham) giam giat FPS",
+    function() return Config.hideFoliage end,
+    function(v)
+        Config.hideFoliage = v
+        if Config.potatoMode then runPotatoWorldSweep(false) end
+    end, 4)
+
+addToggleCard(pGfx, "An Nguoi Choi Khac", "An avatar & hieu ung nguoi choi quanh bai farm",
+    function() return Config.hidePlayers end,
+    function(v)
+        Config.hidePlayers = v
+        refreshOtherPlayersVisibility()
+    end, 5)
+
+addToggleCard(pGfx, "Tat Am Thanh Game", "Tat nhac nen & SFX giam tai CPU/loa khi treo farm",
+    function() return Config.muteAudio end,
+    function(v)
+        Config.muteAudio = v
+        applyAudioMute(v)
+    end, 6)
+
+addToggleCard(pGfx, "Tat Render 3D (Sieu Pin AFK)", "NGUNG ve 3D (~80% Pin) - chi bat khi dang Auto Farm!",
+    function() return Config.afkNo3D end,
+    function(v)
+        Config.afkNo3D = v
+        apply3DRenderState(false)
+        notify("Tiet Kiem Pin", v and "Da TAT ve 3D! Tat nut nay de xem lai map." or "Da bat lai hinh anh 3D.", 2.6)
+    end, 7)
+
+addActionCard(pGfx, "Quet Lai Do Hoa Map Moi", "Chay lai Xam Be Tong cho khu vuc moi tai/stream", "Quet Lai", C.accentDark, function()
+    if not Config.potatoMode then
+        Config.potatoMode = true
+        applyPotatoMode()
+    else
+        runPotatoWorldSweep(true)
+    end
+end, 8)
+
 UI.switchTab = switchTab
 UI.infoSummarySub = infoSummarySub
 UI.infoLvSub = infoLvSub
@@ -4960,6 +5665,20 @@ local function cleanup()
     State.goShopActive = false
     State.combatLogging = false
     clearBossSkillWatchers()
+    Config.afkNo3D = false
+    apply3DRenderState(true)
+    if Config.muteAudio then
+        Config.muteAudio = false
+        applyAudioMute(false)
+    end
+    if Config.potatoMode or State.gfxApplied then
+        Config.potatoMode = false
+        disablePotatoMode(true)
+    end
+    if Config.fpsCapIdx ~= 1 then
+        Config.fpsCapIdx = 1
+        applyFpsCap(true)
+    end
 
     local char, root, hum = getCharRootHum()
     if hum then hum.AutoRotate = true end
@@ -5054,89 +5773,113 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     elseif next(State.gatherMobCache) ~= nil or #State.gatherHeldParts > 0 then
         clearGatherState()
     end
+    if Config.potatoMode then
+        stepPotatoLoop()
+    end
 end))
 
--- 4 Hz UI & ESP Refresh
+-- 4 Hz UI & ESP Refresh (auto-throttles to ~1 Hz when UI minimized to save battery)
 task.spawn(function()
+    local idleTick = 0
     while not State.unloaded do
-        updateEspLabels()
-        local mobsFolder = workspace:FindFirstChild("Mobs")
-        local mobCount, bossCount = 0, 0
-        if mobsFolder then
-            for _, m in ipairs(mobsFolder:GetChildren()) do
-                if isMobAliveModel(m) then
-                    mobCount = mobCount + 1
-                    if resolveMobMeta(m, false).isBoss then
-                        bossCount = bossCount + 1
+        local espActive = Config.espMobs or Config.espBoss or (next(State.espEntries) ~= nil)
+        if espActive then
+            updateEspLabels()
+        end
+        idleTick = idleTick + 1
+        local shouldUpdateUi = State.menuVisible or (idleTick % 3 == 0)
+        if shouldUpdateUi then
+            local mobsFolder = workspace:FindFirstChild("Mobs")
+            local mobCount, bossCount = 0, 0
+            if mobsFolder then
+                for _, m in ipairs(mobsFolder:GetChildren()) do
+                    if isMobAliveModel(m) then
+                        mobCount = mobCount + 1
+                        if resolveMobMeta(m, false).isBoss then
+                            bossCount = bossCount + 1
+                        end
                     end
                 end
             end
-        end
-        local curFloor, curFloorName, curCatalog = getCurrentFloorInfo()
-        local lv, exp = getPlayerLevelExp()
-        local char, root, hum = getCharRootHum()
-        local hpTxt = (hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth))) or "--"
-        local modeTag = Config.autoFarm and (Config.hitPosMode == "Underground" and "Farm:Under" or "Farm:Behind") or (Config.fly and "Fly" or "Idle")
+            local curFloor, curFloorName, curCatalog = getCurrentFloorInfo()
+            local lv, exp = getPlayerLevelExp()
+            local char, root, hum = getCharRootHum()
+            local hpTxt = (hum and string.format("%d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth))) or "--"
+            local modeTag = Config.autoFarm and (Config.hitPosMode == "Underground" and "Farm:Under" or "Farm:Behind") or (Config.fly and "Fly" or "Idle")
 
-        UI.brandSub.Text = string.format("T%d | Lv.%d | %s | %s", curFloor, lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
-        UI.statusLbl.Text = string.format("T%d | HP:%s | Mobs:%d Boss:%d | %s", curFloor, hpTxt, mobCount, bossCount, State.statusMsg)
-        UI.infoSummarySub.Text = string.format("Tang %d (%s) | Bypass: %s (%d fn / %d tbl | Kick:%s)", curFloor, curFloorName, State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
-        UI.infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai: %d | Boss: %d%s", lv, exp, hpTxt, mobCount, bossCount, curFloor >= 2 and " | T2:XaBoss" or "")
-        UI.bossDumpTitle.Text = string.format("Boss Tang %d (%s)", curFloor, curFloorName)
-        local bossNote = (curCatalog and curCatalog.bossSummary) or "Auto IsBoss / BossFloor"
-        local dodgeNote = State.bossSkillActive and (" | NE SKILL: " .. State.bossSkillReason) or ""
-        UI.bossDumpSub.Text = string.format("%s | Live Boss: %d | Can Lv.%d%s", bossNote, bossCount, Config.bossMinLevel, dodgeNote)
-        if State.gatherStatusSub then
-            if not Config.gomQuai then
-                State.gatherStatusSub.Text = string.format("Tat | Kieu: %s (%dm)", Config.gomMode == "Vacuum" and "Hut Net" or "Du Quai", Config.gomRadius)
-            elseif Config.gomMode == "AggroLure" then
-                State.gatherStatusSub.Text = string.format("Du Quai: %s (%d con)", State.gatherStats.phase, State.gatherStats.total)
-            else
-                local gs = State.gatherStats
-                local netTxt = gs.unknownOwner and "Net:?" or string.format("Net:%d/%d", gs.owned, gs.total)
-                local warnTxt = (not gs.unknownOwner and gs.total > 0 and gs.owned == 0) and " [Server lock -> thu Du Quai]" or ""
-                State.gatherStatusSub.Text = string.format("Hut: %d con (%s) | %s%s", gs.total, gs.phase, netTxt, warnTxt)
-            end
-        end
-        if State.skillStatusSub then
-            if not Config.autoSkill then
-                State.skillStatusSub.Text = "Dang tat | Bat de tu bam nut F khi sang"
-            else
-                local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-                local bar = pgui and pgui:FindFirstChild("SkillBarGui")
-                local orbs = bar and bar:FindFirstChild("SkillOrbs")
-                local keyF = orbs and orbs:FindFirstChild("KeyF")
-                if not keyF then
-                    State.skillStatusSub.Text = "Tu bam F khi sang | Cho thanh Skill..."
-                else
-                    local readyF, detailF = inspectSkillOrb(keyF, "F")
-                    if os.clock() - State.lastSkillFiredTime < 1.1 then
-                        State.skillStatusSub.Text = string.format("Nut F: DA BAM (M%d)!", State.skillMethodIdx)
-                    elseif State.skillWaitingM1 then
-                        State.skillStatusSub.Text = string.format("Nut F: Cho dut don M1 de ra F (M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
-                    elseif os.clock() < State.skillBackoffUntil then
-                        local errHint = (State.skillLastErr ~= "") and (" | Err:" .. string.sub(State.skillLastErr, 1, 24)) or ""
-                        State.skillStatusSub.Text = string.format("Nut F: Tam nghi 2s | M%d%s", State.skillMethodIdx, errHint)
-                    elseif readyF then
-                        State.skillStatusSub.Text = string.format("Nut F: SANG (san sang M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
-                    elseif detailF == "an" then
-                        State.skillStatusSub.Text = "Nut F: Dang an (chua rut kiem/UI)"
+            UI.brandSub.Text = string.format("T%d | Lv.%d | %s | %s", curFloor, lv, State.acBypassed and "AC:OK" or "AC:...", modeTag)
+            UI.statusLbl.Text = string.format("T%d | HP:%s | Mobs:%d Boss:%d | %s", curFloor, hpTxt, mobCount, bossCount, State.statusMsg)
+
+            if State.menuVisible then
+                UI.infoSummarySub.Text = string.format("Tang %d (%s) | Bypass: %s (%d fn / %d tbl | Kick:%s)", curFloor, curFloorName, State.acBypassed and "OK" or "...", State.acPatchedCount, State.acDetectorTables, State.kickHooked and "Guard" or "Off")
+                UI.infoLvSub.Text = string.format("Lv.%d (EXP %d) | HP %s | Quai: %d | Boss: %d%s", lv, exp, hpTxt, mobCount, bossCount, curFloor >= 2 and " | T2:XaBoss" or "")
+                UI.bossDumpTitle.Text = string.format("Boss Tang %d (%s)", curFloor, curFloorName)
+                local bossNote = (curCatalog and curCatalog.bossSummary) or "Auto IsBoss / BossFloor"
+                local dodgeNote = State.bossSkillActive and (" | NE SKILL: " .. State.bossSkillReason) or ""
+                UI.bossDumpSub.Text = string.format("%s | Live Boss: %d | Can Lv.%d%s", bossNote, bossCount, Config.bossMinLevel, dodgeNote)
+                if State.gatherStatusSub then
+                    if not Config.gomQuai then
+                        State.gatherStatusSub.Text = string.format("Tat | Kieu: %s (%dm)", Config.gomMode == "Vacuum" and "Hut Net" or "Du Quai", Config.gomRadius)
+                    elseif Config.gomMode == "AggroLure" then
+                        State.gatherStatusSub.Text = string.format("Du Quai: %s (%d con)", State.gatherStats.phase, State.gatherStats.total)
                     else
-                        State.skillStatusSub.Text = string.format("Nut F: Hoi chieu (%s)", tostring(detailF))
+                        local gs = State.gatherStats
+                        local netTxt = gs.unknownOwner and "Net:?" or string.format("Net:%d/%d", gs.owned, gs.total)
+                        local warnTxt = (not gs.unknownOwner and gs.total > 0 and gs.owned == 0) and " [Server lock -> thu Du Quai]" or ""
+                        State.gatherStatusSub.Text = string.format("Hut: %d con (%s) | %s%s", gs.total, gs.phase, netTxt, warnTxt)
+                    end
+                end
+                if State.skillStatusSub then
+                    if not Config.autoSkill then
+                        State.skillStatusSub.Text = "Dang tat | Bat de tu bam nut F khi sang"
+                    else
+                        local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                        local bar = pgui and pgui:FindFirstChild("SkillBarGui")
+                        local orbs = bar and bar:FindFirstChild("SkillOrbs")
+                        local keyF = orbs and orbs:FindFirstChild("KeyF")
+                        if not keyF then
+                            State.skillStatusSub.Text = "Tu bam F khi sang | Cho thanh Skill..."
+                        else
+                            local readyF, detailF = inspectSkillOrb(keyF, "F")
+                            if os.clock() - State.lastSkillFiredTime < 1.1 then
+                                State.skillStatusSub.Text = string.format("Nut F: DA BAM (M%d)!", State.skillMethodIdx)
+                            elseif State.skillWaitingM1 then
+                                State.skillStatusSub.Text = string.format("Nut F: Cho dut don M1 de ra F (M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
+                            elseif os.clock() < State.skillBackoffUntil then
+                                local errHint = (State.skillLastErr ~= "") and (" | Err:" .. string.sub(State.skillLastErr, 1, 24)) or ""
+                                State.skillStatusSub.Text = string.format("Nut F: Tam nghi 2s | M%d%s", State.skillMethodIdx, errHint)
+                            elseif readyF then
+                                State.skillStatusSub.Text = string.format("Nut F: SANG (san sang M%d)", State.skillConfirmedMethod or State.skillMethodIdx)
+                            elseif detailF == "an" then
+                                State.skillStatusSub.Text = "Nut F: Dang an (chua rut kiem/UI)"
+                            else
+                                State.skillStatusSub.Text = string.format("Nut F: Hoi chieu (%s)", tostring(detailF))
+                            end
+                        end
+                    end
+                end
+                if State.shopSummarySub then
+                    local selShop = State.shopTargets[State.shopIdx]
+                    local sDist = (selShop and root) and string.format("%.0fm", (selShop.pos - root.Position).Magnitude) or "--"
+                    State.shopSummarySub.Text = selShop and string.format("Tim thay: %d | Chon: %s (%s)", #State.shopTargets, selShop.name, sDist) or string.format("Tim thay: %d (Bam Quet Lai khi vao thanh)", #State.shopTargets)
+                end
+                if State.gfxStatusSub then
+                    local fpsLabel = (FPS_CAP_PRESETS[Config.fpsCapIdx] or FPS_CAP_PRESETS[1]).label
+                    local no3dTxt = Config.afkNo3D and " | 3D:OFF" or ""
+                    local muteTxt = Config.muteAudio and " | Mute" or ""
+                    if Config.potatoMode then
+                        State.gfxStatusSub.Text = string.format("BAT | Xam Be Tong + Lv1 | %s%s%s | %d obj", fpsLabel, no3dTxt, muteTxt, State.gfxProcessed)
+                    else
+                        State.gfxStatusSub.Text = string.format("Tat | FPS: %s%s%s", fpsLabel, no3dTxt, muteTxt)
                     end
                 end
             end
-        end
-        if State.shopSummarySub then
-            local selShop = State.shopTargets[State.shopIdx]
-            local sDist = (selShop and root) and string.format("%.0fm", (selShop.pos - root.Position).Magnitude) or "--"
-            State.shopSummarySub.Text = selShop and string.format("Tim thay: %d | Chon: %s (%s)", #State.shopTargets, selShop.name, sDist) or string.format("Tim thay: %d (Bam Quet Lai khi vao thanh)", #State.shopTargets)
         end
 
         if Config.espMaterials and next(State.matEntries) == nil then
             refreshMaterialEsp()
         end
-        task.wait(0.25)
+        task.wait(State.menuVisible and 0.25 or 0.60)
     end
 end)
 
