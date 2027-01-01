@@ -61,7 +61,7 @@ local fn_makefolder = ex("makefolder")
 local fn_isfolder = ex("isfolder")
 local MY_ENV = getfenv(1)
 
-local FLY_SPEED_PRESETS = { 38, 60, 90, 120 }
+local FLY_SPEED_PRESETS = { 30, 38, 48, 60, 85 }
 local MOVE_SPEED_PRESETS = {
     { label = "1.0x (Off)", extra = 0 },
     { label = "1.4x (+8)",  extra = 8 },
@@ -127,11 +127,11 @@ local Config = {
     espMaterials = false,
     espMaxDist = 900,
 
-    -- Movement / Fly / Speed
+    -- Movement / Fly / Speed (38 st/s default keeps server [Distance] AC safe)
     fly = false,
     noclip = false,
-    flySpeedIdx = 4,
-    flySpeed = 120,
+    flySpeedIdx = 2,
+    flySpeed = 38,
     moveSpeedIdx = 1, -- 1 = Off
     waypointIdx = 3,
 
@@ -191,6 +191,7 @@ local State = {
     autoSearchIdx = 1,
     wasNoclip = false,
     wasSubmerged = false,
+    surfacingTargetY = nil,
     activeSupineCF = nil,
     gatherAnchor = nil,
     gatherHeldParts = {},
@@ -240,6 +241,10 @@ local State = {
     skillStatusSub = nil,
     bossRouteStartPos = nil,
     bossRouteLeg = "ToBoss",
+    skippedMobs = {},
+    skippedZones = {},
+    skipMoveGoal = nil,
+    skipMoveUntil = 0,
     cachedMapBossPos = nil,
     cachedMapBossName = nil,
     cachedMapBossFloor = nil,
@@ -745,7 +750,7 @@ local function isNoclipNeeded()
     if (Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goBossDoorActive or State.goShopActive) and (Config.moveMode == "FlyNoclip" or Config.hitPosMode == "Underground") then
         return true
     end
-    if State.bossSkillActive then return true end
+    if State.bossSkillActive or State.surfacingTargetY then return true end
     if Config.autoFarm and Config.gomQuai and Config.gomMode == "AggroLure" then
         return true
     end
@@ -763,13 +768,14 @@ local function restoreCollision(char)
     end
 end
 
-local function surfaceAboveGround(char, root)
+local function surfaceAboveGround(char, root, instant)
     State.activeSupineCF = nil
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if hum then hum.AutoRotate = true end
     if not root then
         State.wasSubmerged = false
+        State.surfacingTargetY = nil
         return
     end
     local params = RaycastParams.new()
@@ -778,12 +784,21 @@ local function surfaceAboveGround(char, root)
     local hit = workspace:Raycast(root.Position + Vector3.new(0, 24, 0), Vector3.new(0, -40, 0), params)
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
+    local targetY = root.Position.Y
     if hit then
         local safeY = hit.Position.Y + 3.8
-        local targetY = (root.Position.Y < safeY - 0.5) and safeY or root.Position.Y
-        root.CFrame = CFrame.new(root.Position.X, targetY, root.Position.Z)
+        targetY = (root.Position.Y < safeY - 0.5) and safeY or root.Position.Y
     else
-        root.CFrame = CFrame.new(root.Position.X, root.Position.Y + Config.underDepth + 2.0, root.Position.Z)
+        targetY = root.Position.Y + Config.underDepth + 2.0
+    end
+    local rise = targetY - root.Position.Y
+    if instant or rise <= 3.5 then
+        State.surfacingTargetY = nil
+        if rise > 0.05 then
+            root.CFrame = CFrame.new(root.Position.X, targetY, root.Position.Z)
+        end
+    else
+        State.surfacingTargetY = targetY
     end
     State.wasSubmerged = false
 end
@@ -1554,7 +1569,8 @@ local function moveTowardsPoint(root, hum, targetPos, facePos, dt, forceFly, spe
     else
         local delta = targetPos - myPos
         local spd = speedOverride or Config.flySpeed
-        local stepDist = math.min(delta.Magnitude, spd * math.min(dt, 0.05))
+        local safeDt = math.min(dt, 0.033)
+        local stepDist = math.min(delta.Magnitude, math.min(spd * safeDt, 2.0))
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
         if delta.Magnitude > 0.2 then
@@ -1589,7 +1605,8 @@ local function stepManualFly(dt)
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
     if vel.Magnitude > 0.05 then
-        local nextPos = root.Position + vel.Unit * (Config.flySpeed * math.min(dt, 0.05))
+        local flyStep = math.min(Config.flySpeed * math.min(dt, 0.033), 2.0)
+        local nextPos = root.Position + vel.Unit * flyStep
         local lookDir = cam and Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z) or root.CFrame.LookVector
         if lookDir.Magnitude < 0.01 then lookDir = Vector3.new(0, 0, -1) end
         root.CFrame = CFrame.lookAt(nextPos, nextPos + lookDir.Unit)
@@ -2096,14 +2113,38 @@ local function getFloorBossGoal(playerPos)
         end)
     end
 
-    -- 3. Floor 2+ Workspace.Map.BossFloor / BossPlatform / Door(Boss)
+    -- 3. Floor 2+ Prefer open-world Boss entrance (Door) or nearby BossFloor; avoid flying to distant skybox interior
+    local function isOnMainFieldPos(p)
+        if not p then return false end
+        if math.abs(p.Y - playerPos.Y) > 280 then return false end
+        if (p - playerPos).Magnitude <= 1450 then return true end
+        for _, wpIdx in ipairs(getAvailableWaypointIndices()) do
+            local wp = getWaypointPart(wpIdx)
+            if wp and (p - wp.Position).Magnitude <= 1450 then
+                return true
+            end
+        end
+        return false
+    end
+
     local map = workspace:FindFirstChild("Map")
+    if not foundPos then
+        local doors = scanFloorBossDoors()
+        for _, d in ipairs(doors) do
+            if not d.isMini and isOnMainFieldPos(d.proxPos or d.pos) then
+                foundPos = d.proxPos or d.pos
+                foundName = d.name
+                break
+            end
+        end
+    end
+
     if not foundPos and map then
         for _, key in ipairs({ "BossFloor", "BossPlatform" }) do
             local obj = map:FindFirstChild(key)
             if obj then
                 local p = extractInteractionPos(obj)
-                if p then
+                if p and isOnMainFieldPos(p) then
                     foundPos = p
                     foundName = key
                     break
@@ -2114,15 +2155,8 @@ local function getFloorBossGoal(playerPos)
 
     if not foundPos then
         local doors = scanFloorBossDoors()
-        for _, d in ipairs(doors) do
-            if not d.isMini then
-                foundPos = d.t2Pos or d.pos
-                foundName = d.name
-                break
-            end
-        end
-        if not foundPos and doors[1] then
-            foundPos = doors[1].pos
+        if doors[1] and isOnMainFieldPos(doors[1].proxPos or doors[1].pos) then
+            foundPos = doors[1].proxPos or doors[1].pos
             foundName = doors[1].name
         end
     end
@@ -2131,7 +2165,7 @@ local function getFloorBossGoal(playerPos)
         for _, d in ipairs(map:GetDescendants()) do
             if (d:IsA("BasePart") or d:IsA("Model")) and string.find(string.lower(d.Name), "boss", 1, true) then
                 local p = extractInteractionPos(d)
-                if p then
+                if p and isOnMainFieldPos(p) then
                     foundPos = p
                     foundName = d.Name
                     break
@@ -2163,6 +2197,37 @@ local function getFloorBossGoal(playerPos)
     return foundPos, foundName
 end
 
+local function clearSkippedSpots()
+    table.clear(State.skippedMobs)
+    table.clear(State.skippedZones)
+    State.skipMoveGoal = nil
+    State.skipMoveUntil = 0
+end
+
+local function isMobOrSpotSkipped(mob, pos)
+    local now = os.clock()
+    if mob then
+        local exp = State.skippedMobs[mob]
+        if exp then
+            if now < exp then
+                return true
+            end
+            State.skippedMobs[mob] = nil
+        end
+    end
+    if pos and #State.skippedZones > 0 then
+        for i = #State.skippedZones, 1, -1 do
+            local z = State.skippedZones[i]
+            if not z or now >= z.untilTime then
+                table.remove(State.skippedZones, i)
+            elseif (pos - z.pos).Magnitude <= z.radius then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function findBestMob(playerPos, maxDistOverride)
     local mobsFolder = workspace:FindFirstChild("Mobs")
     if not mobsFolder then return nil, false end
@@ -2175,16 +2240,22 @@ local function findBestMob(playerPos, maxDistOverride)
     -- 1. Priority: Live Boss ONLY when Auto Boss is enabled and Level >= bossMinLevel
     if allowBossSeek then
         local bosses = scanLiveBosses()
-        if #bosses > 0 then
-            table.sort(bosses, function(a, b)
+        local availBosses = {}
+        for _, b in ipairs(bosses) do
+            if not isMobOrSpotSkipped(b.model, b.root.Position) then
+                table.insert(availBosses, b)
+            end
+        end
+        if #availBosses > 0 then
+            table.sort(availBosses, function(a, b)
                 if a.meta.isMiniBoss ~= b.meta.isMiniBoss then
                     return not a.meta.isMiniBoss
                 end
                 return (a.root.Position - playerPos).Magnitude < (b.root.Position - playerPos).Magnitude
             end)
-            State.currentTarget = bosses[1].model
+            State.currentTarget = availBosses[1].model
             State.targetIsBoss = true
-            return bosses[1].model, true
+            return availBosses[1].model, true
         end
     end
 
@@ -2194,12 +2265,12 @@ local function findBestMob(playerPos, maxDistOverride)
         bossRefPos = getFloorBossGoal(playerPos)
     end
 
-    -- 2. Keep locked normal target if still alive, non-Boss (unless allowBossSeek), and in range
+    -- 2. Keep locked normal target if still alive, non-Boss (unless allowBossSeek), not skipped, and in range
     if State.currentTarget and isMobAliveModel(State.currentTarget) then
         local meta = resolveMobMeta(State.currentTarget, false)
         if not meta.isBoss or allowBossSeek then
             local tRoot = getMobRootAndHum(State.currentTarget)
-            if tRoot and (tRoot.Position - playerPos).Magnitude <= searchCap * 1.25 then
+            if tRoot and not isMobOrSpotSkipped(State.currentTarget, tRoot.Position) and (tRoot.Position - playerPos).Magnitude <= searchCap * 1.25 then
                 -- Safety on Floor 2: unlock if a live Boss came right next to current normal mob
                 local tooCloseToLiveBoss = false
                 if floor >= 2 and not meta.isBoss then
@@ -2231,7 +2302,7 @@ local function findBestMob(playerPos, maxDistOverride)
                 local clean = string.lower(meta.name)
                 if filter == "" or string.find(clean, filter, 1, true) then
                     local mRoot = getMobRootAndHum(mob)
-                    if mRoot then
+                    if mRoot and not isMobOrSpotSkipped(mob, mRoot.Position) then
                         local dPlayer = (mRoot.Position - playerPos).Magnitude
                         if dPlayer < searchCap then
                             if floor >= 2 and bossRefPos then
@@ -2596,7 +2667,7 @@ local function collectGatherMobs(originPos, radius, maxCount)
                 local clean = string.lower(meta.name)
                 if filter == "" or string.find(clean, filter, 1, true) then
                     local mRoot, mHum = getMobRootAndHum(mob)
-                    if mRoot and mHum and not mRoot.Anchored then
+                    if mRoot and mHum and not mRoot.Anchored and not isMobOrSpotSkipped(mob, mRoot.Position) then
                         local d = (mRoot.Position - originPos).Magnitude
                         if d <= radius then
                             table.insert(list, { mob = mob, root = mRoot, hum = mHum, dist = d })
@@ -2732,6 +2803,106 @@ local function stepMobVacuum(myRoot)
         or "approaching"
 end
 
+local function skipCurrentFarmSpot()
+    local _, myRoot = getCharRootHum()
+    local curTarget = State.currentTarget
+    local curRoot = (curTarget and isMobAliveModel(curTarget)) and getMobRootAndHum(curTarget) or nil
+    local spotCenter = (curRoot and curRoot.Position) or State.gatherAnchor or (myRoot and myRoot.Position)
+    if not spotCenter then
+        notify("Bo Bai", "Chua xac dinh duoc vi tri bai quai hien tai!", 2.2)
+        return
+    end
+
+    local now = os.clock()
+    local markedCount = 0
+    if curTarget then
+        State.skippedMobs[curTarget] = now + 75
+        markedCount = markedCount + 1
+    end
+    for gm, _ in pairs(State.gatherMobCache) do
+        if gm and not State.skippedMobs[gm] then
+            State.skippedMobs[gm] = now + 75
+            markedCount = markedCount + 1
+        end
+    end
+    for _, lm in ipairs(State.lureBatch) do
+        if lm and not State.skippedMobs[lm] then
+            State.skippedMobs[lm] = now + 75
+            markedCount = markedCount + 1
+        end
+    end
+
+    local mobsFolder = workspace:FindFirstChild("Mobs")
+    if mobsFolder then
+        for _, mob in ipairs(mobsFolder:GetChildren()) do
+            if isMobAliveModel(mob) then
+                local mr = getMobRootAndHum(mob)
+                if mr and (mr.Position - spotCenter).Magnitude <= 55 then
+                    if not State.skippedMobs[mob] then
+                        markedCount = markedCount + 1
+                    end
+                    State.skippedMobs[mob] = now + 75
+                end
+            end
+        end
+    end
+
+    while #State.skippedZones >= 8 do
+        table.remove(State.skippedZones, 1)
+    end
+    table.insert(State.skippedZones, {
+        pos = spotCenter,
+        radius = 65,
+        untilTime = now + 50,
+    })
+
+    State.currentTarget = nil
+    State.targetIsBoss = false
+    State.activeSupineCF = nil
+    clearGatherState()
+    resetLureBatch()
+    clearBossSkillWatchers()
+
+    if myRoot then
+        local nextMob = findBestMob(myRoot.Position, 1600)
+        local nextRoot = nextMob and getMobRootAndHum(nextMob) or nil
+        if nextRoot then
+            State.skipMoveGoal = nextRoot.Position
+            State.skipMoveUntil = now + 14
+            State.currentTarget = nil
+            local dNext = (nextRoot.Position - myRoot.Position).Magnitude
+            if Config.autoFarm then
+                notify("Bo Bai", string.format("Bo %d quai! Dang bay tim bai khac (%.0fm)...", markedCount, dNext), 2.5)
+            else
+                notify("Bo Bai", string.format("Da danh dau bo %d quai/bai nay. Bat Auto Farm se tim bai khac.", markedCount), 2.6)
+            end
+            return
+        end
+
+        local chosenWpPos = nil
+        local bestDist = -1
+        for _, wpIdx in ipairs(getAvailableWaypointIndices()) do
+            local wp = getWaypointPart(wpIdx)
+            if wp then
+                local dSpot = (wp.Position - spotCenter).Magnitude
+                if dSpot > 80 and dSpot > bestDist then
+                    bestDist = dSpot
+                    chosenWpPos = wp.Position
+                end
+            end
+        end
+        if Config.farmRouteMode == "BossLine" then
+            State.bossRouteLeg = (State.bossRouteLeg == "ToBoss") and "ToStart" or "ToBoss"
+        end
+        if chosenWpPos then
+            State.skipMoveGoal = chosenWpPos
+            State.skipMoveUntil = now + 12
+        end
+    end
+
+    notify("Bo Bai", string.format("Da bo bai (%d quai)! Dang di tim bai khac...", markedCount), 2.5)
+end
+
 local function getBossRouteGoal(playerPos)
     return getFloorBossGoal(playerPos)
 end
@@ -2792,7 +2963,7 @@ local function stepSafeFarm(dt)
             State.statusMsg = "Arrived: " .. bEntry.name
             notify("Boss Tele", "Da toi " .. bEntry.name .. "!", 2.4)
         else
-            moveTowardsPoint(root, hum, dest, nil, dt, true, math.max(Config.flySpeed, 95))
+            moveTowardsPoint(root, hum, dest, nil, dt, true)
             State.statusMsg = string.format("Tele -> %s (%.0fm)", bEntry.name, d)
         end
         return
@@ -2870,7 +3041,7 @@ local function stepSafeFarm(dt)
             State.statusMsg = "Arrived: " .. entry.name
             notify("Shop Tele", "Da toi " .. entry.name .. "!", 2.5)
         else
-            moveTowardsPoint(root, hum, targetPos, nil, dt, true, math.max(Config.flySpeed, 95))
+            moveTowardsPoint(root, hum, targetPos, nil, dt, true)
             State.statusMsg = string.format("Tele -> %s (%.0fm)", entry.name, d)
         end
         return
@@ -2908,8 +3079,21 @@ local function stepSafeFarm(dt)
     if not mob then
         State.activeSupineCF = nil
         clearBossSkillWatchers()
-        if State.wasSubmerged then
+        if State.wasSubmerged and Config.moveMode ~= "FlyNoclip" then
             surfaceAboveGround(char, root)
+        end
+        if State.skipMoveGoal and os.clock() < State.skipMoveUntil then
+            local skipDest = State.skipMoveGoal + Vector3.new(0, 5, 0)
+            local dSkip = (skipDest - root.Position).Magnitude
+            if dSkip <= 16 then
+                State.skipMoveGoal = nil
+            else
+                moveTowardsPoint(root, hum, skipDest, nil, dt, Config.moveMode == "FlyNoclip")
+                State.statusMsg = string.format("Bo bai -> Tim quai khac (%.0fm)", dSkip)
+                return
+            end
+        elseif State.skipMoveGoal then
+            State.skipMoveGoal = nil
         end
         if Config.farmRouteMode == "BossLine" then
             local bossPos, bossName = getBossRouteGoal(root.Position)
@@ -3003,6 +3187,7 @@ local function stepSafeFarm(dt)
         State.currentTarget = nil
         return
     end
+    State.skipMoveGoal = nil
 
     local meta = resolveMobMeta(mob, false)
     ensureWeaponDrawn(char)
@@ -3045,13 +3230,13 @@ local function stepSafeFarm(dt)
                             State.lureIdx = State.lureIdx + 1
                             State.lureStepUntil = now + 1.15
                         else
-                            moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true, math.max(Config.flySpeed, 85))
+                            moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true)
                         end
                     elseif now >= State.lureStepUntil then
                         State.lureIdx = State.lureIdx + 1
                         State.lureStepUntil = now + 1.15
                     else
-                        moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true, math.max(Config.flySpeed, 85))
+                        moveTowardsPoint(root, hum, pokePos, lr.Position, dt, true)
                     end
                     return
                 else
@@ -3069,7 +3254,7 @@ local function stepSafeFarm(dt)
                 hum.AutoRotate = true
                 State.gatherStats.phase = "converging"
                 State.statusMsg = "Gom quai vao tam..."
-                moveTowardsPoint(root, hum, center + Vector3.new(0, 2.5, 0), center, dt, true, math.max(Config.flySpeed, 85))
+                moveTowardsPoint(root, hum, center + Vector3.new(0, 2.5, 0), center, dt, true)
                 return
             end
             State.lureConvergeUntil = nil
@@ -3153,7 +3338,7 @@ local function stepSafeFarm(dt)
     local distToMob = (mobPos - myPos).Magnitude
     local atkRangeEff = sinkUnder and math.max(Config.attackRange, effUnderDepth + 4.5) or Config.attackRange
 
-    if distToMob > atkRangeEff or distToStand > 3.2 then
+    if distToMob > atkRangeEff or distToStand > 2.2 then
         State.activeSupineCF = nil
         moveTowardsPoint(root, hum, standPos, mobPos, dt, useCFramePos)
         if distToMob <= atkRangeEff then
@@ -4286,6 +4471,7 @@ addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, tu gom quai 150m 
             State.bossRouteLeg = "ToBoss"
             Config.gomQuai = false
             clearGatherState()
+            clearSkippedSpots()
             if State.wasSubmerged then
                 local char, root = getCharRootHum()
                 surfaceAboveGround(char, root)
@@ -4296,6 +4482,7 @@ addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, tu gom quai 150m 
             flyPad.Visible = false
             Config.gomQuai = true
             Config.gomRadius = 150
+            State.surfacingTargetY = nil
             resetLureBatch()
             local _, r = getCharRootHum()
             State.bossRouteStartPos = r and r.Position or nil
@@ -4306,11 +4493,16 @@ addToggleCard(pFarm, "Auto Farm Level", "Bay thang duong Boss, tu gom quai 150m 
         notify("Auto Farm", v and ("Bat Farm + Gom Quai 150m (" .. (Config.farmRouteMode == "BossLine" and "Thang -> Boss" or "Vong WP") .. ")") or "Da tat Auto Farm & Gom Quai", 2.2)
     end, 1)
 
+addActionCard(pFarm, "Bo Bai (Tim Quai Khac)", "Bo qua dam quai/bai nay va bay tim bai quai khac", "Bo Bai", C.amber, function()
+    skipCurrentFarmSpot()
+end, 2)
+
 addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem len",
     function() return Config.hitPosMode == "Underground" and "Nam Ngua" or "Dang Sau" end,
     function()
         if Config.hitPosMode == "Behind" then
             Config.hitPosMode = "Underground"
+            State.surfacingTargetY = nil
             notify("Kieu Danh", "Nam Ngua Duoi Dat: nup duoi chan quai & chem len!", 2.6)
         else
             Config.hitPosMode = "Behind"
@@ -4321,12 +4513,12 @@ addCycleCard(pFarm, "Kieu Danh Quai", "Dang sau / Nam ngua duoi dat huong kiem l
             end
             notify("Kieu Danh", "Dang Sau: danh sau lung quai.", 2)
         end
-    end, 2, Color3.fromRGB(37, 99, 235))
+    end, 3, Color3.fromRGB(37, 99, 235))
 
 addStepperCard(pFarm, "Do Sau Duoi Dat", "Khoang cach duoi quai khi nam ngua (3.5 - 20.0m)",
     function() return string.format("%.1fm", Config.underDepth) end,
     function() Config.underDepth = math.max(3.5, Config.underDepth - 0.5) end,
-    function() Config.underDepth = math.min(20.0, Config.underDepth + 0.5) end, 3)
+    function() Config.underDepth = math.min(20.0, Config.underDepth + 0.5) end, 4)
 
 addToggleCard(pFarm, "Ne Skill Boss (Lun Sau)", "Boss dung skill tu lun them 3-4m, het skill tro ve so m dat",
     function() return Config.bossSkillDodge end,
@@ -4334,12 +4526,12 @@ addToggleCard(pFarm, "Ne Skill Boss (Lun Sau)", "Boss dung skill tu lun them 3-4
         Config.bossSkillDodge = v
         if not v then State.bossSkillActive = false end
         notify("Boss Dodge", v and ("Bat ne skill Boss (+%.1fm)"):format(Config.bossSkillExtraDepth) or "Da tat ne skill Boss", 2.2)
-    end, 4)
+    end, 5)
 
 addStepperCard(pFarm, "Do Lun Them Skill Boss", "Muc lun sau them khi Boss dung skill (3.0 - 4.0m)",
     function() return string.format("+%.1fm", Config.bossSkillExtraDepth) end,
     function() Config.bossSkillExtraDepth = math.max(3.0, Config.bossSkillExtraDepth - 0.5) end,
-    function() Config.bossSkillExtraDepth = math.min(4.0, Config.bossSkillExtraDepth + 0.5) end, 5)
+    function() Config.bossSkillExtraDepth = math.min(4.0, Config.bossSkillExtraDepth + 0.5) end, 6)
 
 addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm Level (co the tat/doi kieu)",
     function() return Config.gomQuai end,
@@ -4352,7 +4544,7 @@ addToggleCard(pFarm, "Gom Quai (Tich Hop 150m)", "Tu bat 150m khi chay Auto Farm
             resetLureBatch()
             notify("Gom Quai", "Bat (" .. (Config.gomMode == "Vacuum" and "Hut NetOwner" or "Du Quai Aggro") .. ") ban kinh " .. Config.gomRadius .. "m", 2.8)
         end
-    end, 6)
+    end, 7)
 
 addCycleCard(pFarm, "Kieu Gom Quai", "Hut (Net) / Du Quai (neu Server khoa NetOwner)",
     function() return Config.gomMode == "Vacuum" and "Hut (Net)" or "Du Quai" end,
@@ -4365,15 +4557,15 @@ addCycleCard(pFarm, "Kieu Gom Quai", "Hut (Net) / Du Quai (neu Server khoa NetOw
             Config.gomMode = "Vacuum"
             notify("Kieu Gom", "Hut (Net): keo CFrame quai ve 1 diem (can Server cho NetOwner).", 3)
         end
-    end, 7, Color3.fromRGB(14, 165, 233))
+    end, 8, Color3.fromRGB(14, 165, 233))
 
 addStepperCard(pFarm, "Ban Kinh Gom Quai", "Tam gom quai xung quanh diem neo (30 - 150m)",
     function() return string.format("%dm", Config.gomRadius) end,
     function() Config.gomRadius = math.max(30, Config.gomRadius - 10) end,
-    function() Config.gomRadius = math.min(150, Config.gomRadius + 10) end, 8)
+    function() Config.gomRadius = math.min(150, Config.gomRadius + 10) end, 9)
 
 do
-    local _, _, gomSub = makeCardBase(pFarm, "Trang Thai Gom Quai", "Cho bat Gom Quai...", 44, 9)
+    local _, _, gomSub = makeCardBase(pFarm, "Trang Thai Gom Quai", "Cho bat Gom Quai...", 44, 10)
     State.gatherStatusSub = gomSub
 end
 
@@ -4386,13 +4578,13 @@ addCycleCard(pFarm, "Tuyen Bay Tim Quai", "Bay thang duong den Boss hay xoay von
         local _, r = getCharRootHum()
         State.bossRouteStartPos = r and r.Position or nil
         notify("Tuyen Farm", Config.farmRouteMode == "BossLine" and "Bay thang duong toi Boss, gap quai dung lai danh!" or "Che do xoay vong Waypoint.", 2.6)
-    end, 10, Color3.fromRGB(16, 185, 129))
+    end, 11, Color3.fromRGB(16, 185, 129))
 
 addCycleCard(pFarm, "Cach Di Chuyen Farm", "Fly+Noclip xuyen tuong hoac Walk thuong",
     function() return Config.moveMode == "FlyNoclip" and "Fly+Noclip" or "Walk Thuong" end,
     function()
         Config.moveMode = (Config.moveMode == "FlyNoclip") and "Walk" or "FlyNoclip"
-    end, 11)
+    end, 12)
 
 do
     local _, skillSub = addToggleCard(pFarm, "Auto Skill (Nut F)", "Tu bam nut F khi sang (an toan, khong khoa cam ung)",
@@ -4402,17 +4594,17 @@ do
             State.skillPressPendingUntil = 0
             State.skillFailCount = 0
             State.skillBackoffUntil = 0
-        end, 12)
+        end, 13)
     State.skillStatusSub = skillSub
 end
 
 addToggleCard(pFarm, "Auto Ne & Uong Mau", "HP < 28% tu uong binh mau va lui tam thoi",
     function() return Config.autoRetreat end,
-    function(v) Config.autoRetreat = v end, 13)
+    function(v) Config.autoRetreat = v end, 14)
 
 -- Filter Box inside Farm
 do
-    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 14)
+    local card = makeCardBase(pFarm, "Loc Ten Quai (Tuy chon)", "De trong = danh moi quai gan nhat", 44, 15)
     local box = Instance.new("TextBox")
     box.Size = UDim2.fromOffset(96, 26)
     box.Position = UDim2.new(1, -106, 0.5, -13)
@@ -4648,8 +4840,8 @@ addToggleCard(pMove, "Fly (Bay Tu Do)", "Dung Joystick + Camera + nut UP/DN ben 
         notify("Fly", v and "Da bat Bay (co nut UP/DN)" or "Da tat Bay", 2)
     end, 1)
 
-addCycleCard(pMove, "Toc Do Bay (Fly Speed)", "Chinh toc do Fly & Auto Farm Fly",
-    function() return tostring(Config.flySpeed) .. " st/s" end,
+addCycleCard(pMove, "Toc Do Bay (Fly Speed)", "Chinh toc do Fly/Farm (<=48 st/s an toan; >=60 de bi [Distance])",
+    function() return tostring(Config.flySpeed) .. (Config.flySpeed <= 48 and " st/s (OK)" or " st/s (!)") end,
     function()
         Config.flySpeedIdx = (Config.flySpeedIdx % #FLY_SPEED_PRESETS) + 1
         Config.flySpeed = FLY_SPEED_PRESETS[Config.flySpeedIdx]
@@ -4753,6 +4945,8 @@ local function cleanup()
     Config.autoFarm = false
     Config.gomQuai = false
     clearGatherState()
+    clearSkippedSpots()
+    State.surfacingTargetY = nil
     Config.autoBoss = false
     Config.fly = false
     Config.noclip = false
@@ -4770,7 +4964,7 @@ local function cleanup()
     local char, root, hum = getCharRootHum()
     if hum then hum.AutoRotate = true end
     if State.wasSubmerged then
-        surfaceAboveGround(char, root)
+        surfaceAboveGround(char, root, true)
     end
     restoreCollision(char)
 
@@ -4836,9 +5030,21 @@ end))
 trackConn(RunService.Heartbeat:Connect(function(dt)
     if State.unloaded then return end
     if Config.fly then
+        State.surfacingTargetY = nil
         stepManualFly(dt)
     elseif Config.autoFarm or State.goFieldActive or State.goBossPadActive or State.goBossDoorActive or State.goShopActive then
+        State.surfacingTargetY = nil
         stepSafeFarm(dt)
+    elseif State.surfacingTargetY then
+        local _, sRoot = getCharRootHum()
+        if sRoot and sRoot.Position.Y < State.surfacingTargetY - 0.2 then
+            local dy = math.min(State.surfacingTargetY - sRoot.Position.Y, math.min(48 * math.min(dt, 0.033), 2.0))
+            sRoot.AssemblyLinearVelocity = Vector3.zero
+            sRoot.AssemblyAngularVelocity = Vector3.zero
+            sRoot.CFrame = sRoot.CFrame + Vector3.new(0, dy, 0)
+        else
+            State.surfacingTargetY = nil
+        end
     elseif Config.moveSpeedIdx > 1 then
         stepSafeMoveSpeed(dt)
     end
